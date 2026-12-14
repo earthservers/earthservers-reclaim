@@ -37,6 +37,18 @@ ignore = [
     "RUSTSEC-2026-0367",
     "RUSTSEC-2026-0368",
     "RUSTSEC-2026-0369",
+    # zip 4.x, same path as above, triaged 2026-12-14: an abort on a symlink
+    # entry with a huge declared size (0429), unchecked AES auth codes (0545,
+    # needs the `aes-crypto` feature, which the updater doesn't enable:
+    # default-features = false) and ZipStreamReader trusting local-header
+    # names (0548). zip is a cfg(windows)-only dependency of the updater, so
+    # the Linux builds we release don't compile it at all; on Windows it only
+    # opens signature-verified update bundles. tauri-plugin-updater >=2.14
+    # moves to zip ^9 but needs tauri >=2.12 (we're on 2.11): drop all six
+    # zip entries with that upgrade.
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
 ]
 
 [licenses]
