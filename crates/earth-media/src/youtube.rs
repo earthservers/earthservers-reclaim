@@ -51,8 +51,6 @@ impl YouTubeExtractor {
             return Err(YouTubeError::InvalidUrl);
         }
 
-        log::info!("Extracting stream URL for: {}", youtube_url);
-
         let output = Command::new("yt-dlp")
             .arg("-g") // Get URL only
             .arg("-f") // Format selection
@@ -64,7 +62,6 @@ impl YouTubeExtractor {
 
         if !output.status.success() {
             let error = String::from_utf8_lossy(&output.stderr);
-            log::error!("yt-dlp failed: {}", error);
             return Err(YouTubeError::ExtractorError(error.to_string()));
         }
 
@@ -75,7 +72,6 @@ impl YouTubeExtractor {
             .trim()
             .to_string();
 
-        log::info!("Extracted stream URL successfully");
         Ok(stream_url)
     }
 
@@ -84,8 +80,6 @@ impl YouTubeExtractor {
         if !Self::is_youtube_url(youtube_url) {
             return Err(YouTubeError::InvalidUrl);
         }
-
-        log::info!("Getting video info for: {}", youtube_url);
 
         let output = Command::new("yt-dlp")
             .arg("-J") // JSON output
@@ -96,7 +90,6 @@ impl YouTubeExtractor {
 
         if !output.status.success() {
             let error = String::from_utf8_lossy(&output.stderr);
-            log::error!("yt-dlp info failed: {}", error);
             return Err(YouTubeError::ExtractorError(error.to_string()));
         }
 
@@ -119,8 +112,6 @@ impl YouTubeExtractor {
         if !Self::is_youtube_url(youtube_url) {
             return Err(YouTubeError::InvalidUrl);
         }
-
-        log::info!("Extracting full info for: {}", youtube_url);
 
         // Get JSON with URL
         let output = Command::new("yt-dlp")

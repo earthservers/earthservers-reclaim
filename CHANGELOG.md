@@ -5,6 +5,33 @@ All notable changes to Earth Reclaim are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **AI upscaling no longer drops frames on 480p60 and 720p video.** The AI
+  mode now times the model on your GPU at startup and picks, per video, the
+  largest input it can process in time at that frame rate. Sources that fit
+  get the full 2x. Larger or faster ones are shrunk first (still at least
+  1.5x net), and anything beyond that hands over to FSR. On an RTX 4060 Ti,
+  480p60 went from about 70% of frames missing to none, and 720p30 from
+  about 72% to none.
+- **New AI model: 2x-HFA2kAVCCompact** (by Helaman, CC BY 4.0) replaces the
+  Real-ESRGAN animevideo model. It cleans up H.264 compression and keeps
+  faces and fabric looking natural, where the old model painted live action
+  flat. It costs the same per frame. Re-run `scripts/install-ai-upscaler.sh`
+  (or copy `resources/aisr/hfa2kavc-x2-rgba8.onnx` into
+  `~/.earthreclaim/aisr/`) to switch; until then the old model keeps working.
+  The first AI engage afterwards builds a new TensorRT engine.
+- **Cheaper AI pipeline.** The model now takes and returns 8-bit RGBA, with
+  pixel packing done on the GPU (about 20% faster per frame). The AI stage
+  also runs on its own thread, so decode, AI and GL work overlap instead of
+  queueing behind each other.
+- **Quieter logs.** The media player, video surfaces, controls server and
+  upscaler no longer write file names, URLs, stream metadata or debug
+  messages to the terminal or the browser console. Only warnings and errors
+  remain, and warnings stay hidden unless `RUST_LOG` is set.
+
 ## [1.2.7] - 2026-10-24
 
 ### Added

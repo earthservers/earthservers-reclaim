@@ -187,7 +187,6 @@ function compile(gl: WebGLRenderingContext, type: number, src: string): WebGLSha
   gl.shaderSource(sh, src);
   gl.compileShader(sh);
   if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    console.error('[fsrCanvas] shader compile failed:', gl.getShaderInfoLog(sh));
     gl.deleteShader(sh);
     return null;
   }
@@ -207,7 +206,6 @@ function program(gl: WebGLRenderingContext, fragSrc: string): WebGLProgram | nul
   gl.deleteShader(vs);
   gl.deleteShader(fs);
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-    console.error('[fsrCanvas] program link failed:', gl.getProgramInfoLog(p));
     gl.deleteProgram(p);
     return null;
   }
@@ -327,8 +325,7 @@ export function fsrUpscaleToCanvas(
     gl.deleteProgram(easu);
     gl.deleteProgram(rcas);
     return true;
-  } catch (err) {
-    console.error('[fsrCanvas] enhance failed:', err);
+  } catch {
     return false;
   }
 }

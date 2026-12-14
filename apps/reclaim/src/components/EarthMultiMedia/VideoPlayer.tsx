@@ -143,8 +143,8 @@ export function VideoPlayer({
         await document.exitFullscreen();
         setState(s => ({ ...s, isFullscreen: false }));
       }
-    } catch (err) {
-      console.error('Fullscreen error:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   };
 

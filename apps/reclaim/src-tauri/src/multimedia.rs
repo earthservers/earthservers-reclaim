@@ -685,7 +685,7 @@ pub fn local_data_secret() -> String {
                     }
                 }
             }
-            eprintln!("[security] OS keyring unavailable — falling back to a machine-id key for at-rest encryption of low-sensitivity data");
+            log::warn!("[security] OS keyring unavailable — falling back to a machine-id key for at-rest encryption of low-sensitivity data");
             format!(
                 "earthservers::local::{}",
                 machine_uid::get().unwrap_or_else(|_| "default-device".to_string())

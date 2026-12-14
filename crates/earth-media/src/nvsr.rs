@@ -168,7 +168,7 @@ fn preload_sdk_deps(dir: &std::path::Path) {
         // some are alternate versions; libVideoFX's own load reports the truth.
         match unsafe { Library::new(&path) } {
             Ok(lib) => std::mem::forget(lib), // keep resident for SONAME resolution
-            Err(e) => log::debug!("[earth-media] VFX dep {} skipped: {}", path.display(), e),
+            Err(_) => {}
         }
     }
 }
@@ -180,11 +180,6 @@ fn runtime() -> Option<&'static Runtime> {
         let nvcv_path = dir.join("libNVCVImage.so");
         let vfx_path = dir.join("libVideoFX.so");
         if !vfx_path.exists() {
-            log::info!(
-                "[earth-media] NVIDIA VFX SDK not found at {} — 'nvai' enhance unavailable \
-                 (install the Maxine Video Effects SDK or set EARTH_NVVFX_DIR)",
-                dir.display()
-            );
             return None;
         }
         preload_sdk_deps(&dir);
@@ -226,11 +221,6 @@ fn runtime() -> Option<&'static Runtime> {
             _nvcv: nvcv,
             model_dir: CString::new(model_dir().to_string_lossy().as_bytes()).ok()?,
         };
-        log::info!(
-            "[earth-media] NVIDIA VFX SDK loaded from {} (models: {})",
-            dir.display(),
-            model_dir().display()
-        );
         Some(rt)
     })
     .as_ref()
@@ -389,6 +379,70 @@ pub(crate) fn nv_factor(w: i32, h: i32) -> i32 {
     }
 }
 
+/// Share of the frame interval the AI stage may spend per frame. The rest is
+/// headroom for GPU contention (compositor, browser) and frame-time jitter:
+/// running near 100% of the budget is exactly what made QoS drop frames —
+/// once a few frames run late it drops far more than the overrun.
+const AI_BUDGET_SHARE: f64 = 0.75;
+
+/// Smallest overall scale worth the AI pass. Below it the shrink in front of
+/// the model discards more real source detail than the model restores, so AI
+/// mode hands that video to FSR instead.
+const MIN_AI_SCALE: f64 = 1.5;
+
+/// Frame rate assumed when the stream doesn't state one (variable-rate 0/1).
+const DEFAULT_FPS: f64 = 30.0;
+
+/// The scale curve: the size to feed the 2x AI model for a `w`x`h` source at
+/// `fps`, given the measured model cost in ns per input pixel. None = AI
+/// isn't viable for this stream (AI mode falls back to FSR).
+///
+/// Model cost is linear in input pixels (measured 10.3 / 18.4 / 41.8 ms at
+/// 360p / 480p / 720p on an RTX 4060 Ti), so the per-frame budget converts
+/// straight into a pixel budget. Sources inside it go through 1:1 (overall
+/// 2x). Bigger ones — by resolution OR frame rate — are first shrunk just
+/// enough to fit (aspect kept), so the overall scale glides down from 2x as
+/// resolution x fps grows, instead of the AI cost quadrupling with every
+/// doubling of the source. The TensorRT profile bounds (`aisr::MAX_IN_*`)
+/// cap the input the same way.
+pub(crate) fn ai_input_size(w: i32, h: i32, fps: f64, ns_per_px: f64) -> Option<(i32, i32)> {
+    if w <= 0 || h <= 0 || !(ns_per_px > 0.0) {
+        return None;
+    }
+    let fps = if fps.is_finite() && fps > 0.0 { fps } else { DEFAULT_FPS };
+    let budget_ns = 1e9 / fps * AI_BUDGET_SHARE;
+    let max_px = budget_ns / ns_per_px;
+    let (wf, hf) = (w as f64, h as f64);
+    let shrink = (max_px / (wf * hf))
+        .sqrt()
+        .min(crate::aisr::MAX_IN_W as f64 / wf)
+        .min(crate::aisr::MAX_IN_H as f64 / hf)
+        .min(1.0);
+    if 2.0 * shrink < MIN_AI_SCALE {
+        return None;
+    }
+    if shrink >= 1.0 {
+        return Some((w, h));
+    }
+    // Even dimensions (round down so the pixel budget holds).
+    let even = |v: f64| (v as i32) & !1;
+    let (iw, ih) = (even(wf * shrink), even(hf * shrink));
+    if iw < crate::aisr::MIN_IN || ih < crate::aisr::MIN_IN {
+        return None;
+    }
+    Some((iw, ih))
+}
+
+/// Measured per-pixel cost of the active AI backend, once `ai_preflight`
+/// has run. Only the ONNX backend is priced; the Maxine SDK keeps the plain
+/// <=720p gate (None).
+pub(crate) fn ai_cost_ns_per_px() -> Option<f64> {
+    if available() {
+        return None;
+    }
+    crate::aisr::cost_ns_per_px()
+}
+
 /// Blend an AI-upscaled 2x RGBA frame (in `output`) against a nearest-
 /// neighbour 2x of the source, in place: out = ai*strength + orig*(1-strength).
 /// Integer math per channel; alpha forced opaque. `strength` is 0.0..=1.0.
@@ -435,7 +489,7 @@ mod imp {
     pub enum Engine {
         /// NVIDIA Maxine SuperRes (proprietary SDK, per-size effect instance).
         Maxine(SuperRes),
-        /// Open Real-ESRGAN via onnxruntime (module-level session, any size).
+        /// Open AI model via onnxruntime (module-level session, any size).
         Onnx,
     }
 
@@ -719,7 +773,7 @@ mod imp {
             *engine = None;
             if scaling {
                 // Prefer the Maxine SDK when installed; otherwise the open
-                // Real-ESRGAN/onnxruntime backend (the one users can freely get).
+                // ONNX model/onnxruntime backend (the one users can freely get).
                 if available() {
                     match SuperRes::new(in_info.width(), in_info.height()) {
                         Ok(e) => *engine = Some(Engine::Maxine(e)),
@@ -828,7 +882,7 @@ fn ensure_registered() -> bool {
 }
 
 /// Whether ANY AI super-resolution backend can run (Maxine SDK or the open
-/// Real-ESRGAN/onnxruntime path).
+/// ONNX model/onnxruntime path).
 pub fn ai_available() -> bool {
     available() || crate::aisr::available()
 }
@@ -854,7 +908,7 @@ pub fn ai_preflight() -> Result<(), String> {
     if crate::aisr::available() {
         return crate::aisr::preflight();
     }
-    Err("no AI upscaler installed (Real-ESRGAN model + onnxruntime, or the NVIDIA VFX SDK)".into())
+    Err("no AI upscaler installed (AI model + onnxruntime, or the NVIDIA VFX SDK)".into())
 }
 
 /// The AI stage for the enhance bin, or None when no backend is installed
@@ -900,6 +954,45 @@ mod tests {
         // engine would hard-fail on sub-profile shapes.
         assert_eq!(nv_factor(24, 18), 1);
         assert_eq!(nv_factor(0, 0), 1);
+    }
+
+    /// The scale curve at the measured RTX 4060 Ti cost (10.3 ms per 640x360
+    /// frame ≈ 44.7 ns/px): full 2x while the source fits the budget, a
+    /// shrink-then-2x as resolution or fps outgrows it, FSR (None) once the
+    /// overall scale would drop under MIN_AI_SCALE.
+    #[test]
+    fn ai_input_size_follows_budget_curve() {
+        let cost = 10.3e6 / (640.0 * 360.0);
+        // Fits: untouched (overall 2x).
+        assert_eq!(ai_input_size(640, 360, 60.0, cost), Some((640, 360)));
+        assert_eq!(ai_input_size(854, 480, 30.0, cost), Some((854, 480)));
+        // Over budget by fps or by size: shrunk, aspect kept, even dims, and
+        // the overall scale stays >= MIN_AI_SCALE.
+        for (w, h, fps) in [(854, 480, 60.0), (1280, 720, 30.0), (1280, 720, 24.0)] {
+            let (iw, ih) = ai_input_size(w, h, fps, cost).expect("should still use AI");
+            assert!(iw < w && ih < h, "{}x{}@{} must shrink, got {}x{}", w, h, fps, iw, ih);
+            assert!(iw % 2 == 0 && ih % 2 == 0);
+            let aspect = |a: i32, b: i32| a as f64 / b as f64;
+            assert!((aspect(iw, ih) - aspect(w, h)).abs() < 0.01, "aspect drift");
+            assert!(2.0 * iw as f64 / w as f64 >= MIN_AI_SCALE - 0.01);
+            let ms = iw as f64 * ih as f64 * cost / 1e6;
+            assert!(ms <= 1000.0 / fps * AI_BUDGET_SHARE, "{}x{} over budget: {:.1} ms", iw, ih, ms);
+        }
+        // Higher fps never gets a bigger AI input (monotone curve).
+        let p24 = ai_input_size(1280, 720, 24.0, cost).unwrap();
+        let p30 = ai_input_size(1280, 720, 30.0, cost).unwrap();
+        assert!(p24.0 >= p30.0);
+        // Too expensive to be worth it: FSR.
+        assert_eq!(ai_input_size(1280, 720, 60.0, cost), None);
+        assert_eq!(ai_input_size(1920, 1080, 30.0, cost), None);
+        // Unknown frame rate is treated as 30.
+        assert_eq!(ai_input_size(1280, 720, 0.0, cost), ai_input_size(1280, 720, 30.0, cost));
+        // Degenerate inputs.
+        assert_eq!(ai_input_size(0, 0, 30.0, cost), None);
+        assert_eq!(ai_input_size(640, 360, 30.0, 0.0), None);
+        // A GPU 4x faster scales 720p60 fully again — the curve follows the
+        // measured cost, not hard-coded resolutions.
+        assert_eq!(ai_input_size(1280, 720, 60.0, cost / 4.0), Some((1280, 720)));
     }
 
     /// AI-strength blend: 0 = pure nearest-upscale of the source, 1 → left as
@@ -964,7 +1057,7 @@ mod tests {
     }
 
     /// ENGAGED element in a real pipeline: needs an AI backend installed
-    /// (Real-ESRGAN model + onnxruntime in ~/.earthreclaim/aisr, or Maxine).
+    /// (AI model + onnxruntime in ~/.earthreclaim/aisr, or Maxine).
     /// Verifies set_info -> engine creation -> transform_frame produce 2x caps.
     #[test]
     #[ignore = "needs an AI backend installed"]

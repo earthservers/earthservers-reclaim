@@ -88,8 +88,6 @@ fn main() {
         {
             env::set_var("GST_VAAPI_ALL_DRIVERS", "1");
         }
-
-        eprintln!("[Earth Reclaim] Starting with GStreamer hardware acceleration");
     }
 
     reclaim_lib::run()

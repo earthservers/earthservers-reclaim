@@ -137,16 +137,13 @@ impl ControlsServer {
     /// Start the WebSocket server
     pub async fn start(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let listener = TcpListener::bind(format!("127.0.0.1:{}", self.port)).await?;
-        log::info!("Controls WebSocket server started on ws://127.0.0.1:{}", self.port);
 
         let status_tx = self.status_tx.clone();
         let current_status = self.current_status.clone();
         let command_handler = self.command_handler.clone();
 
         tokio::spawn(async move {
-            while let Ok((stream, addr)) = listener.accept().await {
-                log::info!("Controls client connected from {}", addr);
-
+            while let Ok((stream, _addr)) = listener.accept().await {
                 let mut status_rx = status_tx.subscribe();
                 let current_status = current_status.clone();
                 let command_handler = command_handler.clone();
@@ -180,8 +177,6 @@ impl ControlsServer {
                                         if let Ok(text) = msg.to_text() {
                                             match serde_json::from_str::<ControlCommand>(text) {
                                                 Ok(cmd) => {
-                                                    log::debug!("Received control command: {:?}", cmd);
-
                                                     // Handle GetStatus specially
                                                     if matches!(cmd, ControlCommand::GetStatus) {
                                                         // Status will be sent via the broadcast channel
@@ -195,15 +190,12 @@ impl ControlsServer {
                                                     }
                                                 }
                                                 Err(e) => {
-                                                    log::warn!("Invalid control command: {} - {}", text, e);
+                                                    log::warn!("invalid control command: {}", e);
                                                 }
                                             }
                                         }
                                     }
-                                    Err(e) => {
-                                        log::debug!("WebSocket read error: {}", e);
-                                        break;
-                                    }
+                                    Err(_) => break,
                                 }
                             }
                         }
@@ -227,15 +219,9 @@ impl ControlsServer {
 
                     // Run both handlers concurrently
                     tokio::select! {
-                        _ = cmd_handler => {
-                            log::info!("Controls client command handler ended");
-                        },
-                        _ = status_pusher => {
-                            log::info!("Controls client status pusher ended");
-                        },
+                        _ = cmd_handler => {}
+                        _ = status_pusher => {}
                     }
-
-                    log::info!("Controls client disconnected");
                 });
             }
         });

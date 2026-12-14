@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the optional AI video upscaler runtime for Earth Reclaim.
 #
-# The media player's Enhance button gains an "AI (Real-ESRGAN)" mode when
+# The media player's Enhance button gains an "AI" mode when
 # ~/.earthreclaim/aisr contains: the model (shipped in this repo), the official
 # onnxruntime-gpu libraries, the NVIDIA CUDA userland (cuDNN etc. — the
 # same freely-redistributable PyPI packages PyTorch uses), and TensorRT 10
@@ -23,7 +23,9 @@ ORT_VERSION="1.20.1"
 ORT_TGZ="onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz"
 ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${ORT_TGZ}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODEL_SRC="$REPO_ROOT/resources/aisr/realesr-x2.onnx"
+# 2x-HFA2kAVCCompact with RGBA8 I/O (see resources/aisr/README.md). A
+# realesr-x2.onnx left by an older install is ignored once this is present.
+MODELS=(hfa2kavc-x2-rgba8.onnx)
 WHEELS=(
   nvidia-cudnn-cu12
   nvidia-cublas-cu12
@@ -45,8 +47,10 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$AISR_DIR"
 
-echo "==> Model"
-install -m 644 "$MODEL_SRC" "$AISR_DIR/realesr-x2.onnx"
+echo "==> Models"
+for model in "${MODELS[@]}"; do
+  install -m 644 "$REPO_ROOT/resources/aisr/$model" "$AISR_DIR/$model"
+done
 
 echo "==> onnxruntime-gpu ${ORT_VERSION} (GitHub, MIT)"
 curl -L --fail --progress-bar -o "$TMP/$ORT_TGZ" "$ORT_URL"
@@ -97,4 +101,4 @@ PYEOF
 echo
 echo "Installed to $AISR_DIR ($(du -sh "$AISR_DIR" | cut -f1))."
 echo "Restart Reclaim — the media player's Enhance button now cycles"
-echo "Off → FSR → AI (Real-ESRGAN). Remove the directory to uninstall."
+echo "Off → FSR → AI. Remove the directory to uninstall."

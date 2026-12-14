@@ -39,13 +39,12 @@ static NVDEC_AVAILABLE: AtomicBool = AtomicBool::new(false);
 /// software decode (the key gotcha — libav silently outranks nvcodec otherwise,
 /// so you get no acceleration despite everything being installed). Runs once;
 /// must be called AFTER `gst::init()`. If none are present, leaves software
-/// decode untouched and logs it — never fails.
+/// decode untouched — never fails.
 fn init_nvdec_ranks() {
     NVDEC_INIT.call_once(|| {
         // Escape hatch: EARTH_NO_NVDEC=1 keeps software decode, to isolate whether
         // a media crash is in NVDEC vs elsewhere.
         if std::env::var("EARTH_NO_NVDEC").map(|v| v == "1").unwrap_or(false) {
-            eprintln!("[earth-media] NVDEC disabled by EARTH_NO_NVDEC — software decode");
             return;
         }
         // gst-libav decoders are RANK_PRIMARY (256); push NVDEC clearly above.
@@ -57,17 +56,8 @@ fn init_nvdec_ranks() {
                 activated.push(name);
             }
         }
-        if activated.is_empty() {
-            eprintln!(
-                "[earth-media] NVDEC not found — using SOFTWARE decode. \
-                 (Install the nvcodec GStreamer plugin for hardware decode.)"
-            );
-        } else {
+        if !activated.is_empty() {
             NVDEC_AVAILABLE.store(true, Ordering::Relaxed);
-            eprintln!(
-                "[earth-media] NVDEC hardware decode ENABLED (rank-bumped above libav): {:?}",
-                activated
-            );
         }
     });
 }
@@ -82,16 +72,14 @@ pub fn nvdec_available() -> bool {
 /// switching sinks. A GL sink (GPU presentation, no GPU->CPU copy) is opt-in via
 /// `EARTH_VIDEO_SINK=glimagesink` because GL contexts are fragile on this kind of
 /// reparented X11 surface (glimagesink can hard-crash on NVIDIA here).
-fn build_video_sink(hw: bool) -> Option<gst::Element> {
+fn build_video_sink() -> Option<gst::Element> {
     if let Ok(name) = std::env::var("EARTH_VIDEO_SINK") {
         if !name.is_empty() {
-            log::info!("[earth-media] EARTH_VIDEO_SINK override: {}", name);
             return gst::ElementFactory::make(&name).build().ok();
         }
     }
     for name in ["xvimagesink", "ximagesink", "glimagesink"] {
         if let Ok(sink) = gst::ElementFactory::make(name).build() {
-            eprintln!("[earth-media] video sink: {} (hw_decode={})", name, hw);
             return Some(sink);
         }
         log::warn!("[earth-media] video sink '{}' unavailable, trying next", name);
@@ -211,12 +199,9 @@ impl MediaPlayer {
         // Initialize GStreamer
         gst::init().map_err(|e| MediaError::InitError(e.to_string()))?;
 
-        log::info!("GStreamer initialized successfully (using playbin directly)");
-
         // Enable NVDEC hardware decode by bumping nvcodec decoder ranks above
-        // gst-libav software decode. No-op (logged) on systems without nvcodec.
+        // gst-libav software decode. No-op on systems without nvcodec.
         init_nvdec_ranks();
-        let hw_decode = nvdec_available();
 
         // Create playbin - this is the core playback element. playbin auto-plugs
         // the highest-ranked decoder for the media (NVDEC when bumped above).
@@ -224,18 +209,12 @@ impl MediaPlayer {
             .build()
             .map_err(|e| MediaError::PlayerError(format!("Failed to create playbin: {}", e)))?;
 
-        log::info!("Created playbin pipeline");
-
         // Create a video sink for X11 embedding with VideoOverlay support.
         // IMPORTANT: DO NOT use autovideosink - it ignores window handle and creates its own window!
-        // With hardware decode active we prefer a GL sink; xvimagesink stays the fallback.
-        let video_sink = build_video_sink(hw_decode);
+        let video_sink = build_video_sink();
 
         let stored_sink = match video_sink {
             Some(sink) => {
-                let sink_name = sink.factory().map(|f| f.name().to_string()).unwrap_or_default();
-                log::info!("Using video sink: {}", sink_name);
-
                 // Configure the video sink for embedding
                 // Force aspect ratio to be maintained
                 if sink.has_property("force-aspect-ratio", None) {
@@ -255,12 +234,10 @@ impl MediaPlayer {
                 // CRITICAL: Disable navigation/event handling to remove controls
                 if sink.has_property("handle-events", None) {
                     sink.set_property("handle-events", false);
-                    log::info!("Disabled handle-events on video sink");
                 }
 
                 // Set the video sink on playbin
                 pipeline.set_property("video-sink", &sink);
-                log::info!("Set video-sink on playbin");
 
                 Some(sink)
             }
@@ -281,7 +258,6 @@ impl MediaPlayer {
         // The string format uses the flag names separated by +
         let flags_str = "video+audio+soft-volume";
         pipeline.set_property_from_str("flags", flags_str);
-        log::info!("Set playbin flags to '{}' (video + audio + soft-volume)", flags_str);
 
         // Video filter (playbin `video-filter` slot). When GL provably works
         // (one-shot probe) the RESIDENT enhance bin goes in — mode switches then
@@ -293,7 +269,6 @@ impl MediaPlayer {
             match enhance::build_enhance_bin(enhance::default_enhance()) {
                 Ok((bin, ctl)) => {
                     pipeline.set_property("video-filter", &bin);
-                    log::info!("[earth-media] video-filter=resident enhance bin");
                     enhance_ctl = Some(ctl);
                 }
                 Err(e) => {
@@ -313,28 +288,18 @@ impl MediaPlayer {
 
         // VERIFICATION: observe which decoder element actually instantiates in the
         // LIVE pipeline (playbin auto-plugs it). This proves hardware vs software
-        // rather than just "what's installed". The decoder line always logs; set
-        // EARTH_MEDIA_DEBUG=1 to also log every element added.
+        // rather than just "what's installed".
         let active_decoder = Arc::new(Mutex::new(None::<String>));
         if let Some(bin) = pipeline.dynamic_cast_ref::<gst::Bin>() {
             let ad = active_decoder.clone();
-            let debug = std::env::var("EARTH_MEDIA_DEBUG").map(|v| v == "1").unwrap_or(false);
             bin.connect_deep_element_added(move |_bin, _sub_bin, element| {
                 if let Some(factory) = element.factory() {
                     let klass = factory.klass();
                     let name = factory.name().to_string();
                     if klass.contains("Decoder") && klass.contains("Video") {
-                        let is_hw = klass.contains("Hardware") || name.starts_with("nv");
-                        eprintln!(
-                            "[earth-media] video decoder instantiated: {} ({})",
-                            name,
-                            if is_hw { "HARDWARE / NVDEC" } else { "software" }
-                        );
                         if let Ok(mut g) = ad.lock() {
                             *g = Some(name);
                         }
-                    } else if debug {
-                        eprintln!("[earth-media] element added: {} [{}]", name, klass);
                     }
                 }
             });
@@ -358,11 +323,8 @@ impl MediaPlayer {
                     if let Some(structure) = element_msg.structure() {
                         let name = structure.name().as_str();
                         if name == "prepare-window-handle" {
-                            log::info!("Received prepare-window-handle message");
-
                             if let Ok(handle_guard) = window_handle_for_bus.lock() {
                                 if let Some(handle) = *handle_guard {
-                                    log::info!("Setting window handle 0x{:x} in sync handler", handle);
                                     if let Some(ref sink) = video_sink_for_bus {
                                         // Use VideoOverlay interface
                                         if let Ok(overlay) = sink.clone().dynamic_cast::<gstreamer_video::VideoOverlay>() {
@@ -370,7 +332,6 @@ impl MediaPlayer {
                                                 overlay.set_window_handle(handle as usize);
                                             }
                                             overlay.expose();
-                                            log::info!("Window handle set successfully via VideoOverlay");
                                         } else {
                                             log::warn!("Video sink does not implement VideoOverlay");
                                         }
@@ -403,12 +364,10 @@ impl MediaPlayer {
                             .as_deref()
                             .map_or(false, |d| d.contains("gst_base_src_start"));
                     if not_found {
-                        log::debug!("playback error: media file not found");
                         if let Ok(mut e) = error_clone.lock() {
                             *e = Some(ERR_FILE_NOT_FOUND.to_string());
                         }
                     } else if source_start_failed {
-                        log::debug!("playback error: source element failed to start");
                         if let Ok(mut e) = error_clone.lock() {
                             // Placeholder only; the specific reason usually
                             // follows and overrides it.
@@ -423,25 +382,20 @@ impl MediaPlayer {
                             error,
                             debug
                         );
-                        log::error!("{}", error_msg);
                         if let Ok(mut e) = error_clone.lock() {
                             *e = Some(error_msg);
                         }
                     }
                 }
                 MessageView::Warning(warn) => {
-                    log::warn!(
-                        "Warning from {:?}: {} ({:?})",
-                        warn.src().map(|s| s.path_string()),
-                        warn.error(),
-                        warn.debug()
-                    );
+                    // Message only: the element path and debug text can carry
+                    // the media's path/URI.
+                    log::warn!("playback warning: {}", warn.error());
                 }
                 MessageView::Eos(_) => {
                     // End of stream — playback reached the end. playbin stays in the
                     // Playing state here, so this flag is the only reliable end signal
                     // the frontend can poll to auto-advance the queue.
-                    log::info!("Received EOS — playback reached end of stream");
                     if let Ok(mut e) = eos_for_bus.lock() {
                         *e = true;
                     }
@@ -496,17 +450,10 @@ impl MediaPlayer {
 
         match scaler {
             Some(f) => {
-                let fname = f.factory().map(|x| x.name().to_string()).unwrap_or_default();
                 // playbin inserts this in the video path (surrounded by its own
                 // converters as needed). Bare videoscale = passthrough at native
                 // res, Lanczos only when a scale is actually negotiated.
                 pipeline.set_property("video-filter", &f);
-                log::info!(
-                    "[earth-media] HQ scaling: video-filter={} (sink={}, {})",
-                    fname,
-                    sink_name,
-                    if sink_name.contains("gl") { "GPU-side" } else { "CPU-side" }
-                );
             }
             None => {
                 log::warn!("[earth-media] HQ scaler unavailable — using default scaling");
@@ -530,18 +477,15 @@ impl MediaPlayer {
         // Store the handle for the sync bus handler
         if let Ok(mut h) = self.window_handle.lock() {
             *h = Some(handle);
-            log::info!("Stored window handle 0x{:x}", handle);
         }
 
         // Also set it immediately if we have a video sink
         if let Some(ref sink) = self.video_sink {
-            log::info!("Setting VideoOverlay window handle immediately: 0x{:x}", handle);
             if let Ok(overlay) = sink.clone().dynamic_cast::<gstreamer_video::VideoOverlay>() {
                 unsafe {
                     overlay.set_window_handle(handle as usize);
                 }
                 overlay.expose();
-                log::info!("VideoOverlay window handle set successfully");
             } else {
                 log::warn!("Video sink does not implement VideoOverlay interface");
             }
@@ -589,10 +533,6 @@ impl MediaPlayer {
             )));
         };
 
-        // Debug level on purpose: the URI is a path on the user's disk and
-        // should not land in default logs.
-        log::debug!("Loading media: {}", full_uri);
-
         // Clear any previous error
         if let Ok(mut err) = self.last_error.lock() {
             *err = None;
@@ -615,15 +555,11 @@ impl MediaPlayer {
         let _ = self.pipeline.set_state(gst::State::Null);
         self.pipeline.set_property("uri", &full_uri);
 
-        log::info!("URI set on playbin");
-
         Ok(())
     }
 
     /// Start playback
     pub fn play(&self) -> Result<(), MediaError> {
-        log::info!("Starting playback...");
-
         // Resuming/restarting clears any stale end-of-stream flag (e.g. repeat-one
         // replays the same clip after EOS).
         if let Ok(mut e) = self.eos.lock() {
@@ -633,19 +569,14 @@ impl MediaPlayer {
         self.pipeline.set_state(gst::State::Playing)
             .map_err(|e| MediaError::PlaybackError(format!("Failed to play: {:?}", e)))?;
 
-        // Query the pipeline state
-        let (result, current, pending) = self.pipeline.state(gst::ClockTime::from_mseconds(500));
-        log::info!(
-            "Pipeline state after play() - result: {:?}, current: {:?}, pending: {:?}",
-            result, current, pending
-        );
+        // Give the state change up to 500 ms to settle before returning.
+        let _ = self.pipeline.state(gst::ClockTime::from_mseconds(500));
 
         Ok(())
     }
 
     /// Pause playback
     pub fn pause(&self) -> Result<(), MediaError> {
-        log::info!("Pausing playback");
         self.pipeline.set_state(gst::State::Paused)
             .map_err(|e| MediaError::PlaybackError(format!("Failed to pause: {:?}", e)))?;
         Ok(())
@@ -653,7 +584,6 @@ impl MediaPlayer {
 
     /// Stop playback
     pub fn stop(&self) -> Result<(), MediaError> {
-        log::info!("Stopping playback");
         self.pipeline.set_state(gst::State::Null)
             .map_err(|e| MediaError::PlaybackError(format!("Failed to stop: {:?}", e)))?;
         Ok(())
@@ -682,8 +612,6 @@ impl MediaPlayer {
             return Err(MediaError::SeekError("Negative position".to_string()));
         }
 
-        log::info!("Seeking to {}ms", position_ms);
-
         // Seeking back into the clip clears the end-of-stream flag.
         if let Ok(mut e) = self.eos.lock() {
             *e = false;
@@ -701,7 +629,6 @@ impl MediaPlayer {
     /// Set volume (0.0 to 1.0)
     pub fn set_volume(&self, vol: f64) -> Result<(), MediaError> {
         let clamped = vol.clamp(0.0, 1.0);
-        log::info!("Setting volume to {}", clamped);
         self.pipeline.set_property("volume", clamped);
         if let Ok(mut v) = self.volume.lock() {
             *v = clamped;
@@ -716,7 +643,6 @@ impl MediaPlayer {
 
     /// Set muted state
     pub fn set_muted(&self, mute: bool) -> Result<(), MediaError> {
-        log::info!("Setting muted: {}", mute);
         self.pipeline.set_property("mute", mute);
         if let Ok(mut m) = self.muted.lock() {
             *m = mute;
@@ -875,8 +801,6 @@ impl MediaPlayer {
 
     /// Play a YouTube video - extracts stream URL and plays it
     pub fn play_youtube(&self, url: &str) -> Result<VideoInfo, MediaError> {
-        log::info!("Playing YouTube video: {}", url);
-
         // Extract stream URL and info
         let (stream_url, video_info) = YouTubeExtractor::extract_full(url)?;
 
@@ -945,7 +869,6 @@ impl MediaPlayerManager {
         if !*init {
             gst::init().map_err(|e| MediaError::InitError(e.to_string()))?;
             *init = true;
-            log::info!("GStreamer initialized for multi-player manager");
         }
         Ok(())
     }
@@ -956,7 +879,6 @@ impl MediaPlayerManager {
 
         let mut players = recover_lock(self.players.lock())?;
         if !players.contains_key(player_id) {
-            log::info!("Creating new player: {}", player_id);
             let player = MediaPlayer::new()?;
             players.insert(player_id.to_string(), player);
         }
@@ -968,7 +890,6 @@ impl MediaPlayerManager {
         let mut players = recover_lock(self.players.lock())?;
         if let Some(player) = players.remove(player_id) {
             drop(player); // Explicitly stop the player
-            log::info!("Removed player: {}", player_id);
         }
         Ok(())
     }
@@ -1148,7 +1069,6 @@ impl MediaPlayerManager {
         self.get_or_create_player(player_id)?;
         let players = recover_lock(self.players.lock())?;
         if let Some(player) = players.get(player_id) {
-            log::info!("Setting window handle 0x{:x} on player '{}'", handle, player_id);
             player.set_window_handle(handle)
         } else {
             Err(MediaError::PlayerError(format!("Player {} not found", player_id)))
@@ -1204,7 +1124,6 @@ pub fn check_gstreamer() -> Result<String, MediaError> {
     gst::init().map_err(|e| MediaError::InitError(e.to_string()))?;
 
     let version = gst::version_string();
-    log::info!("GStreamer version: {}", version);
 
     // Check for required elements instead of plugins (more reliable across distros)
     // Element names are consistent, plugin names vary
@@ -1230,7 +1149,6 @@ pub fn check_gstreamer() -> Result<String, MediaError> {
     // Try to create a playbin to verify it actually works
     match gst::ElementFactory::make("playbin").build() {
         Ok(_) => {
-            log::info!("GStreamer playbin verified working");
             Ok(version.to_string())
         }
         Err(e) => {

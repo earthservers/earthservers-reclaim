@@ -288,8 +288,7 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
       const mine = ids.filter(id => id.startsWith(`${winLabelRef.current}::`));
       const targets = mine.length ? mine : [`${winLabelRef.current}::pane-0`];
       await Promise.all(targets.map(id => invoke('player_set_enhance', { playerId: id, mode: next })));
-    } catch (err) {
-      console.error('Failed to set video enhancement:', err);
+    } catch {
       setEnhanceMode(prev);
     }
   }, [enhanceMode]);
@@ -312,14 +311,14 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
       await Promise.all(targets.map(id => invoke('player_set_enhance_settings', {
         playerId: id, fsrSharpness: sharpness, aiStrength: strength,
       })));
-    } catch (err) {
-      console.error('Failed to set enhance settings:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   }, []);
   const ENHANCE_LABEL: Record<'off' | 'fsr' | 'nvai', string> = {
     off: 'Enhance: Off',
     fsr: 'Enhance: FSR upscaling',
-    nvai: 'Enhance: AI (Real-ESRGAN)',
+    nvai: 'Enhance: AI upscaling',
   };
   // Extract the pane index from a (possibly namespaced) player id like "main::pane-2".
   const paneIndexOf = useCallback((id: string | null | undefined) => {
@@ -690,8 +689,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
               break;
             }
           }
-        } catch (err) {
-          console.error('[EarthMultiMedia] Control action failed:', err);
+        } catch {
+          // Non-fatal: the UI keeps its current state.
         }
         })();
       };
@@ -713,7 +712,7 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
             volume: status.volume,
             isMuted: status.isMuted,
             title: status.title || '',
-          }).catch(console.error);
+          }).catch(() => {});
         }
       });
       unlisteners.push(unlistenReady);
@@ -792,8 +791,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
           await invoke('create_x11_webview_controls', { bounds, url: controlsUrl });
           floatingControlsCreatedRef.current = true;
           invoke('show_x11_webview_controls').catch(() => {});
-        } catch (err) {
-          console.warn('[EarthMultiMedia] Failed to create controls on-demand:', err);
+        } catch {
+          // Non-fatal: the UI keeps its current state.
         }
       }
     };
@@ -968,8 +967,7 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
         // Exit fullscreen
         await document.exitFullscreen();
       }
-    } catch (err) {
-      console.error('Fullscreen error:', err);
+    } catch {
       // Fallback to CSS-based fullscreen
       const newState = !isFullscreen;
       setIsFullscreen(newState);
@@ -1547,8 +1545,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
             .filter(e => e.isFile && isMediaFile(e.name))
             .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
             .forEach(e => out.push({ source: `file://${base}${sep}${e.name}`, title: e.name }));
-        } catch (err) {
-          console.error('Failed to read dropped folder:', path, err);
+        } catch {
+          // Non-fatal: the UI keeps its current state.
         }
       } else {
         out.push({
@@ -1638,8 +1636,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
 
         track(unlistenOpen);
         track(unlistenCliFiles);
-      } catch (err) {
-        console.error('Failed to setup file open listeners:', err);
+      } catch {
+        // Non-fatal: the UI keeps its current state.
       }
     };
 
@@ -1775,8 +1773,7 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
         mediaPasswordPrompted = true;
         setShowPasswordSetupModal(true);
       }
-    } catch (err) {
-      console.error('Failed to load privacy settings:', err);
+    } catch {
       setMediaLocked(false); // don't trap the user if settings can't be read
     }
   };
@@ -1795,8 +1792,7 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
       } else {
         setUnlockError('Incorrect password');
       }
-    } catch (err) {
-      console.error('Failed to verify media password:', err);
+    } catch {
       setUnlockError('Could not verify password');
     } finally {
       setIsUnlocking(false);
@@ -1833,8 +1829,7 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
       setShowPasswordSetupModal(false);
       setNewPassword('');
       setConfirmPassword('');
-    } catch (err) {
-      console.error('Failed to set password:', err);
+    } catch {
       setPasswordError('Failed to set password. Please try again.');
     } finally {
       setIsSettingPassword(false);
@@ -1851,8 +1846,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
     try {
       const lists = await invoke<Playlist[]>('get_media_playlists', { profileId: profileId });
       setPlaylists(lists);
-    } catch (err) {
-      console.error('Failed to load playlists:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   };
 
@@ -1969,8 +1964,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
             openMedia(queueItems[0].source, queueItems[0].type, queueItems[0].title);
           }
         }
-      } catch (err) {
-        console.error('Failed to open file dialog:', err);
+      } catch {
+        // Non-fatal: the UI keeps its current state.
       }
       return;
     }
@@ -2022,8 +2017,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
       });
       setNewPlaylistName('');
       loadPlaylists();
-    } catch (err) {
-      console.error('Failed to create playlist:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   };
 
@@ -2037,8 +2032,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
         setPlaylistItems([]);
       }
       loadPlaylists();
-    } catch (err) {
-      console.error('Failed to delete playlist:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   };
 
@@ -2075,8 +2070,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
           return u;
         });
       }
-    } catch (err) {
-      console.error('Failed to add playlist to queue:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   };
 
@@ -2099,8 +2094,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
       await invoke('remove_from_media_playlist', { itemId: it.id });
       if (currentPlaylist) loadPlaylistItems(currentPlaylist);
       loadPlaylists(); // refresh item counts
-    } catch (err) {
-      console.error('Failed to remove from playlist:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   };
 
@@ -2110,8 +2105,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
       const items = await invoke<PlaylistItem[]>('get_media_playlist_items', { playlistId: playlist.id });
       setPlaylistItems(items);
       setCurrentPlaylist(playlist);
-    } catch (err) {
-      console.error('Failed to load playlist items:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   };
 
@@ -2131,8 +2126,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
         loadPlaylistItems(currentPlaylist);
       }
       loadPlaylists();
-    } catch (err) {
-      console.error('Failed to add to playlist:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   };
 
@@ -2149,8 +2144,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
       setAddToPlaylistMenuId(null);
       if (currentPlaylist?.id === playlistId) loadPlaylistItems(currentPlaylist);
       loadPlaylists();
-    } catch (err) {
-      console.error('Failed to add item to playlist:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   };
 
@@ -3103,8 +3098,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
                                 });
                               }
                               loadPlaylists();
-                            } catch (err) {
-                              console.error('Failed to save queue as playlist:', err);
+                            } catch {
+                              // Non-fatal: the UI keeps its current state.
                             }
                           },
                         });
@@ -3423,8 +3418,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
                       try {
                         await invoke('update_media_privacy_settings', { settings: newSettings });
                         setPrivacySettings(newSettings);
-                      } catch (err) {
-                        console.error('Failed to update settings:', err);
+                      } catch {
+                        // Non-fatal: the UI keeps its current state.
                       }
                     }}
                     className="w-5 h-5 rounded accent-[var(--primary-color)]"
@@ -3442,8 +3437,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
                       try {
                         await invoke('update_media_privacy_settings', { settings: newSettings });
                         setPrivacySettings(newSettings);
-                      } catch (err) {
-                        console.error('Failed to update settings:', err);
+                      } catch {
+                        // Non-fatal: the UI keeps its current state.
                       }
                     }}
                     className="w-5 h-5 rounded accent-[var(--primary-color)]"
@@ -3462,8 +3457,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
                         try {
                           await invoke('update_media_privacy_settings', { settings: newSettings });
                           setPrivacySettings(newSettings);
-                        } catch (err) {
-                          console.error('Failed to update settings:', err);
+                        } catch {
+                          // Non-fatal: the UI keeps its current state.
                         }
                       }}
                       className="w-5 h-5 rounded accent-[var(--primary-color)]"
@@ -3486,8 +3481,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
                         try {
                           await invoke('update_media_privacy_settings', { settings: newSettings });
                           setPrivacySettings(newSettings);
-                        } catch (err) {
-                          console.error('Failed to update settings:', err);
+                        } catch {
+                          // Non-fatal: the UI keeps its current state.
                         }
                       }}
                       className="w-5 h-5 rounded accent-[var(--primary-color)]"
@@ -3509,8 +3504,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
                       try {
                         await invoke('update_media_privacy_settings', { settings: newSettings });
                         setPrivacySettings(newSettings);
-                      } catch (err) {
-                        console.error('Failed to update settings:', err);
+                      } catch {
+                        // Non-fatal: the UI keeps its current state.
                       }
                     }}
                     className="w-full bg-black/30 border border-gray-700/50 rounded px-3 py-2 text-sm text-white"
@@ -3530,8 +3525,8 @@ export function EarthMultiMedia({ profileId, initialSource, initialType, onFulls
                       if (confirm('Clear all media history?')) {
                         try {
                           await invoke('clear_media_history', { profileId: profileId });
-                        } catch (err) {
-                          console.error('Failed to clear history:', err);
+                        } catch {
+                          // Non-fatal: the UI keeps its current state.
                         }
                       }
                     }}

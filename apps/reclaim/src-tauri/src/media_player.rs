@@ -116,7 +116,6 @@ impl MediaPlayerState {
         let mut guard = self.0.lock().map_err(|e| e.to_string())?;
         if guard.is_none() {
             *guard = Some(MediaPlayer::new().map_err(|e| e.to_string())?);
-            log::info!("Legacy media player initialized");
         }
         Ok(guard)
     }
@@ -359,7 +358,6 @@ pub async fn get_window_xid(window: tauri::Window) -> Result<u64, String> {
             || std::env::var("DISPLAY").is_ok();
 
         if !is_x11 {
-            log::info!("Not running on X11 (Wayland?), VideoOverlay embedding not supported");
             return Err("VideoOverlay requires X11, not supported on Wayland".to_string());
         }
 
@@ -369,12 +367,10 @@ pub async fn get_window_xid(window: tauri::Window) -> Result<u64, String> {
                 match handle.as_raw() {
                     RawWindowHandle::Xlib(xlib_handle) => {
                         let xid = xlib_handle.window as u64;
-                        log::info!("Got X11 XID via Xlib: 0x{:x}", xid);
                         Ok(xid)
                     }
                     RawWindowHandle::Xcb(xcb_handle) => {
                         let xid = xcb_handle.window.get() as u64;
-                        log::info!("Got X11 XID via XCB: 0x{:x}", xid);
                         Ok(xid)
                     }
                     other => {
@@ -392,7 +388,6 @@ pub async fn get_window_xid(window: tauri::Window) -> Result<u64, String> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        log::info!("VideoOverlay embedding only supported on Linux/X11");
         Err("VideoOverlay embedding only supported on Linux/X11".to_string())
     }
 }

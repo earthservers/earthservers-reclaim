@@ -1256,6 +1256,7 @@ dependencies = [
 name = "earth-media"
 version = "0.1.0"
 dependencies = [
+ "env_logger",
  "gstreamer",
  "gstreamer-base",
  "gstreamer-pbutils",

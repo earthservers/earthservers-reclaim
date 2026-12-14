@@ -64,7 +64,6 @@ export function MediaControls() {
         wsRef.current = ws;
 
         ws.onopen = () => {
-          console.log('[MediaControls] WebSocket connected');
           if (mounted) {
             setIsConnected(true);
             // Request current status
@@ -93,13 +92,12 @@ export function MediaControls() {
                 isFullscreen: data.isFullscreen ?? prev.isFullscreen,
               }));
             }
-          } catch (err) {
-            console.error('[MediaControls] Failed to parse message:', err);
+          } catch {
+            // Non-fatal: the UI keeps its current state.
           }
         };
 
         ws.onclose = () => {
-          console.log('[MediaControls] WebSocket disconnected');
           if (mounted) {
             setIsConnected(false);
             // Reconnect after delay
@@ -107,11 +105,8 @@ export function MediaControls() {
           }
         };
 
-        ws.onerror = (err) => {
-          console.error('[MediaControls] WebSocket error:', err);
-        };
-      } catch (err) {
-        console.error('[MediaControls] Failed to connect:', err);
+        ws.onerror = () => {}; // onclose follows and schedules the reconnect
+      } catch {
         if (mounted) {
           reconnectTimeoutRef.current = setTimeout(connect, 2000);
         }

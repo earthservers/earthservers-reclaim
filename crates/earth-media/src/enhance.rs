@@ -6,8 +6,13 @@
 //! A single RESIDENT bin sits in playbin's `video-filter` slot for the whole
 //! life of the player:
 //!
-//!   videoconvert ! [earthnvsr] ! glupload ! glcolorconvert ! glshader(A)
-//!     ! caps ! glshader(B) ! caps ! glcolorconvert ! gldownload ! videoconvert
+//!   videoconvert ! [queue ! earthnvsr ! queue] ! glupload ! glcolorconvert
+//!     ! glshader(A) ! caps ! glshader(B) ! caps ! glcolorconvert ! gldownload
+//!     ! videoconvert
+//!
+//! (The queues around the AI stage exist only when an AI backend is
+//! installed; they put decode, inference and the GL/sink tail on separate
+//! threads — see `build_enhance_bin`.)
 //!
 //! Mode switching happens INSIDE the bin, live — no pipeline restart (swapping
 //! `video-filter` itself requires a NULL round-trip, which blanked playback):
@@ -251,9 +256,7 @@ pub fn gl_available() -> bool {
             Some(eos && mean > 4)
         })()
         .unwrap_or(false);
-        if ok {
-            log::info!("[earth-media] enhance: GL probe OK — resident enhance bin enabled");
-        } else {
+        if !ok {
             log::warn!("[earth-media] enhance: GL probe FAILED — enhance unavailable");
         }
         ok
@@ -462,6 +465,17 @@ fn output_size(w: i32, h: i32) -> Option<(i32, i32)> {
     Some((even(w as f64 * f), even(h as f64 * f)))
 }
 
+/// A short frame-count-bounded queue used as a thread boundary. Byte/time
+/// limits are off: AI-scaled frames are up to ~15 MB (2560x1440 RGBA), which
+/// the default 10 MB cap would turn into a one-frame queue.
+fn make_thread_queue() -> Result<gst::Element, MediaError> {
+    let q = make("queue")?;
+    q.set_property("max-size-buffers", 3u32);
+    q.set_property("max-size-bytes", 0u32);
+    q.set_property("max-size-time", 0u64);
+    Ok(q)
+}
+
 fn make(name: &str) -> Result<gst::Element, MediaError> {
     gst::ElementFactory::make(name)
         .build()
@@ -489,6 +503,23 @@ struct CtlState {
     /// IDENTICAL capsfilter caps mid-play churns renegotiation, and that took
     /// down live pipelines (qtdemux "not-negotiated") on no-op mode switches.
     applied: Option<(bool, i32, i32, Option<gst::Fraction>)>,
+    /// The SOURCE stream entering the bin (before any AI shrink) — what the
+    /// AI scale curve prices.
+    src_in: Option<SrcInfo>,
+    /// What apply() last wrote to the AI stage: (engaged, pre-scale size —
+    /// the source size or the curve's shrink; None = unconstrained, before
+    /// the stream is known). Same strict no-op rule as `applied`.
+    applied_ai: Option<(bool, Option<(i32, i32)>)>,
+}
+
+/// Source stream geometry and rate, from the caps entering the bin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SrcInfo {
+    w: i32,
+    h: i32,
+    par: Option<gst::Fraction>,
+    /// Frames per second; 0.0 when the stream doesn't say (variable rate).
+    fps: f64,
 }
 
 /// Live controls for the resident enhance bin. Held by the player; the caps
@@ -499,9 +530,16 @@ pub struct EnhanceCtl {
     rcas: gst::Element,
     caps_scale: gst::Element,
     caps_out: gst::Element,
-    /// The Maxine AI stage, present only when the SDK runtime was found.
+    /// The AI stage, present only when an AI backend was found.
     nvsr: Option<gst::Element>,
+    /// The capsfilter after the AI pre-scale (`videoscale`): pins the AI
+    /// input size when the scale curve shrinks the source. Present with
+    /// `nvsr`.
+    caps_ai_in: Option<gst::Element>,
     state: Mutex<CtlState>,
+    /// Serialises apply(): it runs from two caps probes on different
+    /// streaming threads (bin entry, GL entry) plus mode switches.
+    apply_lock: Mutex<()>,
 }
 
 impl EnhanceCtl {
@@ -517,7 +555,7 @@ impl EnhanceCtl {
         if mode == EnhanceMode::NvAi {
             if self.nvsr.is_none() {
                 return Err(MediaError::PlayerError(
-                    "AI upscaling is not available (install the Real-ESRGAN model + onnxruntime, \
+                    "AI upscaling is not available (install the AI model + onnxruntime, \
                      or the NVIDIA VFX SDK)".to_string(),
                 ));
             }
@@ -535,11 +573,8 @@ impl EnhanceCtl {
             }
             st.mode = mode;
         }
-        if let Some(nvsr) = &self.nvsr {
-            nvsr.set_property("engaged", mode == EnhanceMode::NvAi);
-        }
+        // apply() engages/disengages the AI stage (per the scale curve).
         self.apply();
-        log::info!("[earth-media] enhance mode -> '{}' (live)", mode.as_str());
         Ok(())
     }
 
@@ -584,18 +619,79 @@ impl EnhanceCtl {
                 ]),
             );
         }
-        log::info!(
-            "[earth-media] enhance settings -> sharpness {:.2} stops, AI strength {:.0}% (live)",
-            settings.fsr_sharpness,
-            settings.ai_strength * 100.0
-        );
         Ok(())
     }
 
-    /// (Re)apply shaders, caps and uniforms for the current mode + last-seen
-    /// input size. Called on mode changes and from the caps probe. Strictly a
-    /// no-op when nothing would change (see CtlState::applied).
+    /// (Re)apply the AI stage and the GL stage for the current mode + last-
+    /// seen stream. Called on mode changes and from both caps probes. Strictly
+    /// a no-op when nothing would change (see CtlState::applied/applied_ai).
     fn apply(&self) {
+        let _serial = self.apply_lock.lock();
+        self.apply_ai();
+        self.apply_gl();
+    }
+
+    /// The AI stage: whether it engages, and the size it is fed — the scale
+    /// curve (`nvsr::ai_input_size`) priced with the cost measured at engage.
+    /// Sources inside the per-frame budget pass 1:1 (overall 2x); bigger
+    /// ones (by size OR frame rate) are shrunk by the pre-scale to fit; when
+    /// even that isn't worth it, the AI stage stays off and the GL stage runs
+    /// FSR instead — so AI mode never runs over budget into QoS frame drops.
+    fn apply_ai(&self) {
+        let (Some(nvsr), Some(caps_ai_in)) = (&self.nvsr, &self.caps_ai_in) else { return };
+        let (mode, src) = match self.state.lock() {
+            Ok(s) => (s.mode, s.src_in),
+            Err(_) => return,
+        };
+        // The pre-scale is PINNED (to the source size, or the curve's shrink)
+        // as soon as the stream is known — in every mode. Left unconstrained
+        // it would satisfy the GL stage's FSR caps pin by upscaling on the
+        // CPU before the GL stage, which then FSR'd that again (compounding
+        // to the 4K cap). Pinned, it can only pass through or shrink.
+        let ai = mode == EnhanceMode::NvAi;
+        let next = match src {
+            None => (ai, None),
+            Some(src) => {
+                let full = Some((src.w, src.h));
+                match (ai, crate::nvsr::ai_cost_ns_per_px()) {
+                    (false, _) => (false, full),
+                    (true, Some(cost)) => match crate::nvsr::ai_input_size(src.w, src.h, src.fps, cost) {
+                        Some(size) => (true, Some(size)),
+                        None => (false, full),
+                    },
+                    // Unpriced backend: the element's own <=720p gate decides.
+                    (true, None) => (true, full),
+                }
+            }
+        };
+        {
+            let mut st = match self.state.lock() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            if st.applied_ai == Some(next) {
+                return;
+            }
+            st.applied_ai = Some(next);
+        }
+        let caps = match (next.1, src) {
+            (Some((iw, ih)), Some(src)) => {
+                let mut c = gst::Caps::builder("video/x-raw").field("width", iw).field("height", ih);
+                // Keep the pixel aspect so fixation can't reshape the frame.
+                if let Some(par) = src.par {
+                    c = c.field("pixel-aspect-ratio", par);
+                }
+                c.build()
+            }
+            _ => gst::Caps::new_empty_simple("video/x-raw"),
+        };
+        // Size first, so the element engages against the curve's input.
+        caps_ai_in.set_property("caps", &caps);
+        nvsr.set_property("engaged", next.0);
+    }
+
+    /// The GL stage: FSR shaders + 2x caps, or passthrough.
+    fn apply_gl(&self) {
         let (mode, last_in, settings) = match self.state.lock() {
             Ok(s) => (s.mode, s.last_in, s.settings),
             Err(_) => return,
@@ -604,9 +700,9 @@ impl EnhanceCtl {
 
         // What the GL stage should do. FSR scales here. NvAi normally scales
         // UPSTREAM (this stage sees the post-NvSR size via its caps probe) — but
-        // the AI element only engages for <=720p sources (fp32 real-time
-        // budget); for bigger inputs it stays 1:1 and the GL stage steps in
-        // with FSR so "AI mode" degrades to FSR instead of crawling.
+        // when the scale curve rules AI out for the stream (or the element's
+        // size gate does), it stays 1:1 and the GL stage steps in with FSR so
+        // "AI mode" degrades to FSR instead of dropping frames.
         let gl_fsr = match mode {
             EnhanceMode::Fsr => true,
             EnhanceMode::Off => false,
@@ -690,7 +786,6 @@ impl EnhanceCtl {
                     ("u_sharpness", settings.rcas_uniform()),
                 ]),
             );
-            log::info!("[earth-media] enhance: FSR {}x{} -> {}x{}", w, h, ow, oh);
         } else {
             self.easu.set_property("fragment", PASSTHROUGH_FRAGMENT);
             self.rcas.set_property("fragment", PASSTHROUGH_FRAGMENT);
@@ -736,12 +831,43 @@ pub fn build_enhance_bin(initial: EnhanceMode) -> Result<(gst::Element, Arc<Enha
     caps_scale.set_property("caps", &any_gl);
     caps_out.set_property("caps", &any_gl);
 
-    // Optional Tier-2 AI stage (only when the Maxine runtime is present).
+    // Optional Tier-2 AI stage (only when an AI backend is installed), between
+    // two queues. Each queue is a thread boundary, so decode + colour
+    // conversion (upstream), AI inference, and the GL round trip + sink
+    // (downstream) run IN PARALLEL instead of back to back on one streaming
+    // thread: a frame then costs the slowest stage, not the sum of all of
+    // them — the difference between holding the frame budget and QoS
+    // dropping frames. The post-queue also lets the AI work ahead while the
+    // sink waits on the clock, absorbing per-frame jitter.
     let nvsr = crate::nvsr::make_element();
+    let ai_queues = match nvsr {
+        Some(_) => Some((make_thread_queue()?, make_thread_queue()?)),
+        None => None,
+    };
+    // AI pre-scale: the scale curve's shrink (see EnhanceCtl::apply_ai). It
+    // sits BEFORE the colour conversion — scaling the decoder's YUV is
+    // cheaper than RGBA — and on the upstream thread, in parallel with the
+    // AI. Passthrough (zero cost) while its capsfilter is unconstrained.
+    let ai_pre = match nvsr {
+        Some(_) => {
+            let scale = make("videoscale")?;
+            // Exact target size; the caps carry the source PAR, so no
+            // letterboxing to "fix" the rounding-level aspect difference.
+            scale.set_property("add-borders", false);
+            let caps = make("capsfilter")?;
+            caps.set_property("caps", gst::Caps::new_empty_simple("video/x-raw"));
+            Some((scale, caps))
+        }
+        None => None,
+    };
 
-    let mut chain: Vec<&gst::Element> = vec![&caps_entry, &convert_pre];
-    if let Some(n) = &nvsr {
-        chain.push(n);
+    let mut chain: Vec<&gst::Element> = vec![&caps_entry];
+    if let Some((scale, caps)) = &ai_pre {
+        chain.extend([scale, caps]);
+    }
+    chain.push(&convert_pre);
+    if let (Some(n), Some((q_pre, q_post))) = (&nvsr, &ai_queues) {
+        chain.extend([q_pre, n, q_post]);
     }
     chain.extend([
         &upload, &convert_in, &easu, &caps_scale, &rcas, &caps_out, &convert_gl_out, &download,
@@ -784,8 +910,48 @@ pub fn build_enhance_bin(initial: EnhanceMode) -> Result<(gst::Element, Arc<Enha
         caps_scale,
         caps_out,
         nvsr: nvsr.clone(),
-        state: Mutex::new(CtlState { mode: EnhanceMode::Off, settings, last_in: None, applied: None }),
+        caps_ai_in: ai_pre.as_ref().map(|(_, caps)| caps.clone()),
+        state: Mutex::new(CtlState {
+            mode: EnhanceMode::Off,
+            settings,
+            last_in: None,
+            applied: None,
+            src_in: None,
+            applied_ai: None,
+        }),
+        apply_lock: Mutex::new(()),
     });
+
+    // Track the SOURCE stream (size, PAR, fps) at the AI pre-scale's input —
+    // what the scale curve prices. On the caps event's way in, so the
+    // pre-scale's target is set before it negotiates for the new stream.
+    if let Some((scale, _)) = &ai_pre {
+        let weak: Weak<EnhanceCtl> = Arc::downgrade(&ctl);
+        let scale_sink = scale
+            .static_pad("sink")
+            .ok_or_else(|| MediaError::PlayerError("enhance: videoscale has no sink pad".into()))?;
+        scale_sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_pad, info| {
+            let Some(ctl) = weak.upgrade() else { return gst::PadProbeReturn::Ok };
+            let Some(ev) = info.event() else { return gst::PadProbeReturn::Ok };
+            let gst::EventView::Caps(caps_ev) = ev.view() else { return gst::PadProbeReturn::Ok };
+            let Some(s) = caps_ev.caps().structure(0) else { return gst::PadProbeReturn::Ok };
+            let (Ok(w), Ok(h)) = (s.get::<i32>("width"), s.get::<i32>("height")) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let fps = s
+                .get::<gst::Fraction>("framerate")
+                .ok()
+                .filter(|f| f.numer() > 0 && f.denom() > 0)
+                .map(|f| f.numer() as f64 / f.denom() as f64)
+                .unwrap_or(0.0);
+            let par = s.get::<gst::Fraction>("pixel-aspect-ratio").ok();
+            if let Ok(mut st) = ctl.state.lock() {
+                st.src_in = Some(SrcInfo { w, h, par, fps });
+            }
+            ctl.apply();
+            gst::PadProbeReturn::Ok
+        });
+    }
 
     // Track the GL stage's input size from the caps flowing into glupload —
     // that pad sees the POST-NvSR resolution, so FSR sizing and the AI stage
@@ -1024,11 +1190,176 @@ mod tests {
         pipeline.set_state(gst::State::Null).unwrap();
     }
 
-    /// Aspect-ratio repro: AI mode with a VERTICAL source first (fails the
-    /// nv_factor gate on height -> GL-FSR pins vertical 2x dims), then the
-    /// source switches to HORIZONTAL mid-play (same resident bin, like a queue
+    /// End-to-end AI-mode THROUGHPUT of the resident bin (not just the model):
+    /// I420 source -> enhance(nvai) -> videoconvert -> the sink's format, run
+    /// unsynced, so frames/s = what the whole chain can sustain. Real-time
+    /// needs this >= the video's fps with headroom; below it, QoS drops frames
+    /// and video falls behind audio. Prints the sink formats xvimagesink offers
+    /// (READY only — no window) so the tail conversion matches production.
+    /// Run with: cargo test --release -p earth-media -- --ignored
+    ///   enhance_ai_throughput --nocapture
+    #[test]
+    #[ignore = "needs display + GL + AI backend installed"]
+    fn enhance_ai_throughput() {
+        gst::init().unwrap();
+        assert!(crate::nvsr::ai_available(), "no AI backend installed");
+        crate::nvsr::ai_preflight().unwrap();
+
+        let sink_format = gst::ElementFactory::make("xvimagesink")
+            .build()
+            .ok()
+            .and_then(|xv| {
+                xv.set_state(gst::State::Ready).ok()?;
+                let caps = xv.static_pad("sink")?.query_caps(None);
+                let _ = xv.set_state(gst::State::Null);
+                println!("xvimagesink accepts: {}", caps);
+                let s = caps.structure(0)?;
+                s.get::<String>("format")
+                    .ok()
+                    .or_else(|| s.get::<gst::List>("format").ok()?.first()?.get::<String>().ok())
+            })
+            .unwrap_or_else(|| "I420".to_string());
+        println!("tail format: {}", sink_format);
+
+        for (w, h) in [(640i32, 360i32), (854, 480), (1280, 720)] {
+            let frames = 240u64;
+            let pipeline = gst::Pipeline::new();
+            let src = gst::ElementFactory::make("videotestsrc")
+                .property("num-buffers", frames as i32)
+                .build()
+                .unwrap();
+            let incaps = gst::ElementFactory::make("capsfilter")
+                .property(
+                    "caps",
+                    gst::Caps::builder("video/x-raw")
+                        .field("format", "I420")
+                        .field("width", w)
+                        .field("height", h)
+                        .field("framerate", gst::Fraction::new(30, 1))
+                        .build(),
+                )
+                .build()
+                .unwrap();
+            let (enhance, _ctl) = build_enhance_bin(EnhanceMode::NvAi).unwrap();
+            let convert = gst::ElementFactory::make("videoconvert").build().unwrap();
+            let outcaps = gst::ElementFactory::make("capsfilter")
+                .property(
+                    "caps",
+                    gst::Caps::builder("video/x-raw").field("format", sink_format.as_str()).build(),
+                )
+                .build()
+                .unwrap();
+            let sink = gst::ElementFactory::make("fakesink").property("sync", false).build().unwrap();
+            let elems = [&src, &incaps, &enhance, &convert, &outcaps, &sink];
+            pipeline.add_many(elems).unwrap();
+            gst::Element::link_many(elems).unwrap();
+
+            // Time from the FIRST frame at the sink (excludes startup) to EOS.
+            let first = Arc::new(Mutex::new(None::<std::time::Instant>));
+            let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            {
+                let (first, count) = (first.clone(), count.clone());
+                sink.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    first.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+                    count.fetch_add(1, Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                });
+            }
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let bus = pipeline.bus().unwrap();
+            let msg = bus
+                .timed_pop_filtered(gst::ClockTime::from_seconds(120), &[gst::MessageType::Eos, gst::MessageType::Error])
+                .expect("timed out");
+            if let gst::MessageView::Error(e) = msg.view() {
+                panic!("{}x{}: pipeline error: {} ({:?})", w, h, e.error(), e.debug());
+            }
+            let elapsed = first.lock().unwrap().unwrap().elapsed().as_secs_f64();
+            let n = count.load(Ordering::Relaxed);
+            let out_w: i32 = enhance
+                .static_pad("src")
+                .unwrap()
+                .current_caps()
+                .and_then(|c| c.structure(0)?.get("width").ok())
+                .unwrap_or(0);
+            pipeline.set_state(gst::State::Null).unwrap();
+            println!(
+                "nvai {}x{} -> width {}: {} frames, {:.1} ms/frame ({:.1} fps)",
+                w, h, out_w, n, elapsed * 1000.0 / (n.max(2) - 1) as f64, (n.max(2) - 1) as f64 / elapsed
+            );
+        }
+    }
+
+    /// The user-visible symptom, measured: REAL-TIME playback of a clip
+    /// through playbin (demux + decode + audio clock) with the enhance bin in
+    /// AI mode, into a clock-synced, QoS-enabled sink that takes xvimagesink's
+    /// YV12 — no window. Prints the sink's rendered/dropped counts; dropped
+    /// frames are what the viewer sees as stutter (QoS drops late frames to
+    /// keep A/V sync). Set EARTH_ENHANCE_TEST_MEDIA to the clip path.
+    #[test]
+    #[ignore = "needs display + GL + AI backend + EARTH_ENHANCE_TEST_MEDIA"]
+    fn enhance_ai_real_playback_drops() {
+        let media = std::env::var("EARTH_ENHANCE_TEST_MEDIA").expect("set EARTH_ENHANCE_TEST_MEDIA");
+        gst::init().unwrap();
+        assert!(crate::nvsr::ai_available(), "no AI backend installed");
+        crate::nvsr::ai_preflight().unwrap();
+
+        let playbin = gst::ElementFactory::make("playbin").build().unwrap();
+        let uri = gst::glib::filename_to_uri(&media, None).unwrap();
+        playbin.set_property("uri", uri.as_str());
+        let (enhance, _ctl) = build_enhance_bin(EnhanceMode::NvAi).unwrap();
+        playbin.set_property("video-filter", &enhance);
+        let sink_bin = gst::parse::bin_from_description(
+            "videoconvert ! video/x-raw,format=YV12 ! fakesink name=s sync=true qos=true",
+            true,
+        )
+        .unwrap();
+        let fakesink = sink_bin.by_name("s").unwrap();
+        playbin.set_property("video-sink", &sink_bin);
+
+        playbin.set_state(gst::State::Playing).unwrap();
+        let bus = playbin.bus().unwrap();
+        let msg = bus
+            .timed_pop_filtered(gst::ClockTime::from_seconds(60), &[gst::MessageType::Eos, gst::MessageType::Error])
+            .expect("timed out");
+        if let gst::MessageView::Error(e) = msg.view() {
+            panic!("pipeline error: {} ({:?})", e.error(), e.debug());
+        }
+        // QoS drops mostly happen UPSTREAM of the sink (the AI element skips
+        // late frames before transforming them), so the sink's own `dropped`
+        // undercounts: compare what was rendered with what the clip holds.
+        let rendered = fakesink.property::<gst::Structure>("stats").get::<u64>("rendered").unwrap_or(0);
+        let in_caps = enhance.static_pad("sink").unwrap().current_caps().unwrap();
+        let fps = in_caps.structure(0).unwrap().get::<gst::Fraction>("framerate").unwrap();
+        let duration = playbin.query_duration::<gst::ClockTime>().unwrap();
+        let expected = (duration.nseconds() as f64 / 1e9 * fps.numer() as f64 / fps.denom() as f64).round() as u64;
+        let out_w: i32 = enhance
+            .static_pad("src")
+            .unwrap()
+            .current_caps()
+            .and_then(|c| c.structure(0)?.get("width").ok())
+            .unwrap_or(0);
+        playbin.set_state(gst::State::Null).unwrap();
+        let missing = expected.saturating_sub(rendered);
+        println!(
+            "real playback {} @{}/{} (out width {}): rendered {}/{}, missing {} ({:.1}%)",
+            std::path::Path::new(&media).file_name().unwrap().to_string_lossy(),
+            fps.numer(),
+            fps.denom(),
+            out_w,
+            rendered,
+            expected,
+            missing,
+            100.0 * missing as f64 / expected.max(1) as f64
+        );
+    }
+
+    /// Aspect-ratio repro: AI mode with a VERTICAL source first (the scale
+    /// curve rules AI out -> GL-FSR pins vertical dims), then the source
+    /// switches to HORIZONTAL mid-play (same resident bin, like a queue
     /// advance). The bin's output must follow the new aspect — the reported
     /// bug squished horizontal videos vertically after a vertical video.
+    /// Also walks the curve's middle branch: a vertical 480p source is
+    /// shrunk to the TensorRT profile's 720 rows, then AI-scaled 2x.
     #[test]
     #[ignore = "needs display + GL + AI backend installed"]
     fn enhance_bin_aspect_follows_source_switch_in_ai_mode() {
@@ -1040,7 +1371,15 @@ mod tests {
             .build()
             .unwrap();
         let incaps = gst::ElementFactory::make("capsfilter").build().unwrap();
+        // 720x1280: the profile caps the AI input at 720 rows -> overall
+        // 1.125x < MIN_AI_SCALE -> FSR (2160 rows = the 4K cap).
         let vertical = gst::Caps::builder("video/x-raw")
+            .field("width", 720i32)
+            .field("height", 1280i32)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .build();
+        // 480x854: shrunk to 404x720 (profile-bound), AI 2x -> 808x1440.
+        let vertical_480 = gst::Caps::builder("video/x-raw")
             .field("width", 480i32)
             .field("height", 854i32)
             .field("framerate", gst::Fraction::new(30, 1))
@@ -1089,9 +1428,9 @@ mod tests {
             );
         };
 
-        // AI mode on the vertical source: gate fails on height -> GL-FSR 2x.
+        // AI mode on the vertical source: curve rules AI out -> GL-FSR.
         ctl.set_mode(EnhanceMode::NvAi).unwrap();
-        settle((960, 1708), "nvai-vertical (FSR fallback)", &bus);
+        settle((1214, 2160), "nvai-vertical (FSR fallback)", &bus);
 
         // Live source switch to horizontal (like the next queue item): the AI
         // stage now engages (2x) and the output must be 1708x960 — NOT the
@@ -1099,9 +1438,28 @@ mod tests {
         incaps.set_property("caps", &horizontal);
         settle((1708, 960), "nvai-horizontal after vertical", &bus);
 
-        // And back to vertical again for good measure.
+        // Vertical 480p: shrink-then-AI, aspect kept.
+        incaps.set_property("caps", &vertical_480);
+        settle((808, 1440), "nvai-vertical-480 (shrink + AI)", &bus);
+
+        incaps.set_property("caps", &horizontal);
+        settle((1708, 960), "nvai-horizontal after shrink", &bus);
+
+        // And back to the FSR-fallback vertical again for good measure.
         incaps.set_property("caps", &vertical);
-        settle((960, 1708), "nvai-vertical again", &bus);
+        settle((1214, 2160), "nvai-vertical again", &bus);
+
+        // MODE switches on a shrink-path source (the user pressing the button
+        // mid-video): Off -> NvAi must shrink + engage live, and back.
+        incaps.set_property("caps", &vertical_480);
+        ctl.set_mode(EnhanceMode::Off).unwrap();
+        settle((480, 854), "off on vertical-480", &bus);
+        ctl.set_mode(EnhanceMode::NvAi).unwrap();
+        settle((808, 1440), "nvai engaged mid-play on vertical-480", &bus);
+        ctl.set_mode(EnhanceMode::Fsr).unwrap();
+        settle((960, 1708), "fsr from shrunk nvai", &bus);
+        ctl.set_mode(EnhanceMode::NvAi).unwrap();
+        settle((808, 1440), "nvai again from fsr", &bus);
 
         let (_, state, _) = pipeline.state(gst::ClockTime::ZERO);
         assert_eq!(state, gst::State::Playing, "pipeline must stay PLAYING");

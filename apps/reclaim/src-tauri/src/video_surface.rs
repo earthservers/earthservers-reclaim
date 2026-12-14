@@ -27,7 +27,6 @@ pub struct SurfaceBounds {
     pub height: i32,
 }
 
-
 /// Store video surface info - both the DrawingArea XID (for GStreamer) and GTK Window XID (for positioning)
 /// GTK objects are not Send/Sync, so we only store the window IDs
 #[derive(Debug, Clone)]
@@ -88,11 +87,6 @@ pub async fn create_video_surface(
     let y = (bounds.y as f64 * scale_factor) as i32;
     let width = ((bounds.width as f64 * scale_factor).max(100.0)) as u32;
     let height = ((bounds.height as f64 * scale_factor).max(100.0)) as u32;
-
-    log::info!(
-        "Creating GTK video surface '{}' at ({}, {}) size {}x{}, parent XID: 0x{:x}, scale: {}",
-        player_id, x, y, width, height, parent_xid, scale_factor
-    );
 
     let player_id_for_closure = player_id.clone();
     let app = window.app_handle().clone();
@@ -217,8 +211,6 @@ pub async fn create_video_surface(
                 return Err("Failed to get XID from DrawingArea".to_string());
             }
 
-            log::info!("GTK DrawingArea XID: 0x{:x}", xid);
-
             // Also get the GTK Window's XID for reparenting
             let gtk_window_gdk = gtk_window.window()
                 .ok_or("GTK Window has no GDK window")?;
@@ -233,8 +225,6 @@ pub async fn create_video_surface(
                 let ptr: *mut std::ffi::c_void = ToGlibPtr::<*mut gdk::ffi::GdkWindow>::to_glib_none(&gtk_window_gdk).0 as *mut _;
                 gdk_x11_window_get_xid(ptr)
             };
-
-            log::info!("GTK Window XID: 0x{:x}", gtk_window_xid);
 
             // Reparent the GTK window under the Tauri window using X11
             unsafe {
@@ -261,11 +251,6 @@ pub async fn create_video_surface(
 
                 xlib::XSync(display, xlib::False);
                 xlib::XCloseDisplay(display);
-
-                log::info!(
-                    "Reparented GTK window 0x{:x} under Tauri 0x{:x} at ({}, {}) size {}x{}",
-                    gtk_window_xid, parent_xid, x, y, width, height
-                );
             }
 
             // Prevent GTK window from being garbage collected
@@ -293,11 +278,6 @@ pub async fn create_video_surface(
             gtk_window_xid,
         });
     }
-
-    log::info!(
-        "Video surface '{}' created - DrawingArea XID: 0x{:x}, GTK Window XID: 0x{:x}",
-        player_id, drawing_area_xid, gtk_window_xid
-    );
 
     // Return the DrawingArea XID for GStreamer's VideoOverlay
     Ok(drawing_area_xid)
@@ -363,8 +343,6 @@ pub async fn update_video_surface(
             xlib::XCloseDisplay(display);
         }
     }
-
-    log::debug!("Updated video surface '{}' to ({}, {}) size {}x{}", player_id, x, y, width, height);
 
     Ok(())
 }
@@ -490,10 +468,6 @@ pub async fn destroy_video_surface(player_id: String) -> Result<(), String> {
                 xlib::XCloseDisplay(display);
             }
         }
-        log::info!(
-            "Destroyed video surface '{}' (GTK Window: 0x{:x}, DrawingArea: 0x{:x})",
-            player_id, info.gtk_window_xid, info.drawing_area_xid
-        );
     }
 
     Ok(())
@@ -643,12 +617,6 @@ pub async fn create_controls_overlay(
     let height = ((bounds.height as f64 * scale_factor).max(60.0)) as u32;
 
     let overlay_id = format!("{}-controls", player_id);
-    let player_id_for_closure = player_id.clone();
-
-    log::info!(
-        "Creating GTK controls overlay '{}' at ({}, {}) size {}x{}",
-        overlay_id, x, y, width, height
-    );
 
     let overlay_id_clone = overlay_id.clone();
     let (tx, rx) = mpsc::channel();
@@ -734,11 +702,8 @@ pub async fn create_controls_overlay(
 
             // Skip backward button
             let skip_back_btn = create_button("media-skip-backward-symbolic", "Previous");
-            let player_id_back = player_id_for_closure.clone();
             skip_back_btn.connect_clicked(move |_| {
-                log::info!("Controls: Skip backward clicked for player {}", player_id_back);
-                // Emit event that TypeScript can listen to
-                // For now, just log - we'll connect this to the player
+                // Not wired to the player yet (no-op).
             });
             hbox.pack_start(&skip_back_btn, false, false, 0);
 
@@ -765,11 +730,9 @@ pub async fn create_controls_overlay(
             play_btn.style_context().add_provider(&play_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
 
             let is_playing_clone = is_playing.clone();
-            let player_id_play = player_id_for_closure.clone();
             let play_btn_ref = play_btn.clone();
             play_btn.connect_clicked(move |_| {
                 let currently_playing = is_playing_clone.load(std::sync::atomic::Ordering::SeqCst);
-                log::info!("Controls: Play/Pause clicked for player {}, currently playing: {}", player_id_play, currently_playing);
 
                 // Toggle state
                 is_playing_clone.store(!currently_playing, std::sync::atomic::Ordering::SeqCst);
@@ -787,9 +750,8 @@ pub async fn create_controls_overlay(
 
             // Skip forward button
             let skip_fwd_btn = create_button("media-skip-forward-symbolic", "Next");
-            let player_id_fwd = player_id_for_closure.clone();
             skip_fwd_btn.connect_clicked(move |_| {
-                log::info!("Controls: Skip forward clicked for player {}", player_id_fwd);
+                // Not wired to the player yet (no-op).
             });
             hbox.pack_start(&skip_fwd_btn, false, false, 0);
 
@@ -828,8 +790,6 @@ pub async fn create_controls_overlay(
             if window_xid == 0 {
                 return Err("Failed to get XID from controls overlay window".to_string());
             }
-
-            log::info!("Controls overlay window XID: 0x{:x}", window_xid);
 
             // Reparent under Tauri window and position above video surface
             unsafe {
@@ -878,8 +838,6 @@ pub async fn create_controls_overlay(
             is_playing,
         });
     }
-
-    log::info!("GTK Controls overlay created with XID: 0x{:x}", window_xid);
 
     Ok(window_xid)
 }
@@ -1024,7 +982,6 @@ pub async fn destroy_controls_overlay(player_id: String) -> Result<(), String> {
                 xlib::XCloseDisplay(display);
             }
         }
-        log::info!("Destroyed controls overlay '{}' (XID: 0x{:x})", overlay_id, info.window_xid);
     }
 
     Ok(())
@@ -1051,23 +1008,19 @@ pub async fn create_floating_controls_window(
     app: tauri::AppHandle,
     bounds: SurfaceBounds,
 ) -> Result<(), String> {
-    use tauri::{WebviewUrl, WebviewWindowBuilder};
+    use tauri::WebviewWindowBuilder;
 
     // Only create one controls window
     {
         let mut created = CONTROLS_WEBVIEW_CREATED.lock().map_err(|e| e.to_string())?;
         if *created {
-            log::info!("Floating controls window already exists");
             return Ok(());
         }
         *created = true;
     }
 
-    log::info!("Creating floating controls webview window at ({}, {}) size {}x{}",
-        bounds.x, bounds.y, bounds.width, bounds.height);
-
     // Create a new webview window for controls
-    let controls_window = WebviewWindowBuilder::new(
+    let _controls_window = WebviewWindowBuilder::new(
         &app,
         "media-controls",
         crate::app_content_url("/media-controls"),
@@ -1088,8 +1041,6 @@ pub async fn create_floating_controls_window(
     .incognito(true)
     .build()
     .map_err(|e| format!("Failed to create controls window: {}", e))?;
-
-    log::info!("Floating controls webview window created: {:?}", controls_window.label());
 
     Ok(())
 }
@@ -1182,9 +1133,6 @@ pub async fn create_x11_webview_controls(
     use std::ptr;
 
     let label = window.label().to_string();
-    log::info!("=== create_x11_webview_controls CALLED (window: {}) ===", label);
-    log::info!("  URL: {}", url);
-    log::info!("  Bounds: x={}, y={}, w={}, h={}", bounds.x, bounds.y, bounds.width, bounds.height);
 
     // Check if already created or creation in progress for THIS window (race guard).
     {
@@ -1196,7 +1144,6 @@ pub async fn create_x11_webview_controls(
             }
             creating.insert(label.clone());
         }
-        log::info!("✓ Marked {} as creating", label);
 
         // CRASH-STOP: only ever allow ONE native WebKitGTK controls webview total.
         // Creating a second one (for a second app window) crashes the shared WebKit
@@ -1212,13 +1159,9 @@ pub async fn create_x11_webview_controls(
     }
 
     // Check if we're on X11
-    log::info!("Checking X11 environment...");
     let session_type = std::env::var("XDG_SESSION_TYPE").ok();
     let gdk_backend = std::env::var("GDK_BACKEND").ok();
     let display = std::env::var("DISPLAY").ok();
-    log::info!("  XDG_SESSION_TYPE: {:?}", session_type);
-    log::info!("  GDK_BACKEND: {:?}", gdk_backend);
-    log::info!("  DISPLAY: {:?}", display);
 
     let is_x11 = session_type.as_deref() == Some("x11")
         || gdk_backend.as_deref() == Some("x11")
@@ -1229,10 +1172,9 @@ pub async fn create_x11_webview_controls(
         log::error!("✗ Not running on X11!");
         return Err("X11 webview controls require X11".to_string());
     }
-    log::info!("✓ Running on X11");
 
-    // Get the parent window XID from Tauri
-    let parent_xid = match window.window_handle() {
+    // Validate the parent window handle (X11 only); the XID isn't needed here.
+    let _parent_xid = match window.window_handle() {
         Ok(handle) => {
             match handle.as_raw() {
                 RawWindowHandle::Xlib(xlib_handle) => xlib_handle.window as u64,
@@ -1259,11 +1201,6 @@ pub async fn create_x11_webview_controls(
     let width = (bounds.width as f64 * scale_factor) as u32;
     let height = (bounds.height as f64 * scale_factor) as u32;
 
-    log::info!(
-        "Creating X11 webview controls at ({}, {}) size {}x{}, URL: {}, parent XID: 0x{:x}",
-        x, y, width, height, url, parent_xid
-    );
-
     let (tx, rx) = mpsc::channel();
     let url_clone = url.clone();
 
@@ -1273,16 +1210,13 @@ pub async fn create_x11_webview_controls(
         use webkit2gtk::{WebView, WebContext, WebViewExt, SettingsExt};
 
         let result: Result<u64, String> = (|| {
-            log::info!("→ GTK thread: Initializing GTK...");
             let _ = gtk::init();
-            log::info!("✓ GTK initialized");
 
             // Create as Popup (override-redirect) so the window manager does NOT
             // manage or re-place it. A managed Toplevel was being force-centered
             // by the WM regardless of our requested position; Popup is bypassed by
             // the WM entirely, so XMoveResizeWindow positions it exactly at the
             // requested bottom-center coordinates (same approach as the video surface).
-            log::info!("Creating GTK Popup (override-redirect) window...");
             let gtk_window = gtk::Window::new(gtk::WindowType::Popup);
             gtk_window.set_title("Media Controls");
             gtk_window.set_default_size(width as i32, height as i32);
@@ -1290,13 +1224,11 @@ pub async fn create_x11_webview_controls(
             gtk_window.set_app_paintable(true);
             // Don't skip taskbar - we want it to show as a separate window preview
             gtk_window.set_skip_pager_hint(true);
-            log::info!("✓ GTK window created: {}x{}", width, height);
 
             // Enable transparency (ARGB visual)
             if let Some(screen) = gtk::prelude::WidgetExt::screen(&gtk_window) {
                 if let Some(visual) = screen.rgba_visual() {
                     gtk_window.set_visual(Some(&visual));
-                    log::info!("Set RGBA visual for transparent window");
                 } else {
                     log::warn!("No RGBA visual available - transparency may not work");
                 }
@@ -1340,23 +1272,16 @@ pub async fn create_x11_webview_controls(
             webview.set_vexpand(true);
 
             // Load the controls URL
-            log::info!("Loading URL into webview: {}", url_clone);
             WebViewExt::load_uri(&webview, &url_clone);
 
             // Add webview to window
-            log::info!("Adding webview to window...");
             gtk_window.add(&webview);
-            log::info!("Calling show_all()...");
             gtk_window.show_all();
-            log::info!("✓ Window and webview shown");
 
             // Get window XID
-            log::info!("Getting GDK window...");
             let gdk_window = gtk_window.window()
                 .ok_or("GTK Window has no GDK window")?;
-            log::info!("✓ Got GDK window");
 
-            log::info!("Getting X11 XID...");
             let window_xid: u64 = unsafe {
                 use glib::translate::ToGlibPtr;
 
@@ -1373,21 +1298,15 @@ pub async fn create_x11_webview_controls(
                 return Err("Failed to get XID from webview controls window".to_string());
             }
 
-            log::info!("✓ Got X11 XID: 0x{:x}", window_xid);
-
             // Position the controls window and set X11 properties
-            log::info!("Setting X11 window properties...");
             unsafe {
-                log::info!("Opening X11 display...");
                 let display = xlib::XOpenDisplay(ptr::null());
                 if display.is_null() {
                     log::error!("✗ Failed to open X11 display");
                     return Err("Failed to open X11 display".to_string());
                 }
-                log::info!("✓ X11 display opened");
 
                 // Set WM_CLASS property (required for taskbar identification)
-                log::info!("Setting WM_CLASS...");
                 let class_name = std::ffi::CString::new("MediaControls").unwrap();
                 let class_class = std::ffi::CString::new("Reclaim").unwrap();
                 let mut class_hint = xlib::XClassHint {
@@ -1395,10 +1314,8 @@ pub async fn create_x11_webview_controls(
                     res_class: class_class.as_ptr() as *mut i8,
                 };
                 xlib::XSetClassHint(display, window_xid as xlib::Window, &mut class_hint);
-                log::info!("✓ WM_CLASS set");
 
                 // Set _NET_WM_WINDOW_TYPE to _NET_WM_WINDOW_TYPE_UTILITY for proper taskbar appearance
-                log::info!("Setting _NET_WM_WINDOW_TYPE...");
                 let net_wm_window_type = xlib::XInternAtom(display, b"_NET_WM_WINDOW_TYPE\0".as_ptr() as *const i8, xlib::False);
                 let net_wm_window_type_utility = xlib::XInternAtom(display, b"_NET_WM_WINDOW_TYPE_UTILITY\0".as_ptr() as *const i8, xlib::False);
                 xlib::XChangeProperty(
@@ -1411,20 +1328,15 @@ pub async fn create_x11_webview_controls(
                     &net_wm_window_type_utility as *const _ as *const u8,
                     1
                 );
-                log::info!("✓ _NET_WM_WINDOW_TYPE set");
 
                 // The frontend now passes absolute screen coordinates directly
                 // No need to calculate - just use the bounds as-is
                 let abs_x = x;
                 let abs_y = y;
 
-                log::info!("Controls will be at absolute position ({}, {}) size {}x{}", abs_x, abs_y, width, height);
-
                 // DON'T reparent - keep as toplevel window
                 // Just move to the correct screen position
-                log::info!("Moving and resizing window...");
                 xlib::XMoveResizeWindow(display, window_xid as xlib::Window, abs_x, abs_y, width, height);
-                log::info!("✓ Window moved and resized");
 
                 // NOTE: We intentionally do NOT set WM_TRANSIENT_FOR here. A
                 // transient window is treated by most window managers as a dialog
@@ -1433,7 +1345,6 @@ pub async fn create_x11_webview_controls(
                 // _NET_WM_STATE_ABOVE (below) keeps it on top without the centering.
 
                 // Set _NET_WM_STATE to prevent focus stealing
-                log::info!("Setting _NET_WM_STATE properties...");
                 let net_wm_state = xlib::XInternAtom(display, b"_NET_WM_STATE\0".as_ptr() as *const i8, xlib::False);
                 let net_wm_state_above = xlib::XInternAtom(display, b"_NET_WM_STATE_ABOVE\0".as_ptr() as *const i8, xlib::False);
                 // Note: _NET_WM_STATE_SKIP_TASKBAR is intentionally not used - we want taskbar visibility
@@ -1451,17 +1362,14 @@ pub async fn create_x11_webview_controls(
                     states.as_ptr() as *const u8,
                     states.len() as i32
                 );
-                log::info!("✓ _NET_WM_STATE set");
 
                 // Set input hint to prevent focus stealing
-                log::info!("Setting WM hints to prevent focus...");
                 let wm_hints = xlib::XAllocWMHints();
                 if !wm_hints.is_null() {
                     (*wm_hints).flags = xlib::InputHint;
                     (*wm_hints).input = xlib::False; // Don't accept input focus
                     xlib::XSetWMHints(display, window_xid as xlib::Window, wm_hints);
                     xlib::XFree(wm_hints as *mut _);
-                    log::info!("✓ WM hints set to prevent focus");
                 } else {
                     log::warn!("⚠ Failed to allocate WM hints");
                 }
@@ -1470,16 +1378,11 @@ pub async fn create_x11_webview_controls(
                 // This allows the window manager to manage the window and show it in taskbar/previews
 
                 // Map and raise to top
-                log::info!("Mapping window...");
                 xlib::XMapWindow(display, window_xid as xlib::Window);
-                log::info!("✓ Window mapped");
-                log::info!("Raising window to top...");
                 xlib::XRaiseWindow(display, window_xid as xlib::Window);
-                log::info!("✓ Window raised");
 
                 xlib::XSync(display, xlib::False);
                 xlib::XCloseDisplay(display);
-                log::info!("✓ X11 operations complete");
             }
 
             // Prevent GTK window from being garbage collected
@@ -1492,7 +1395,6 @@ pub async fn create_x11_webview_controls(
         let _ = tx.send(result);
     });
 
-    log::info!("Waiting for GTK thread result...");
     let window_xid = rx.recv()
         .map_err(|e| {
             if let Ok(mut creating) = X11_WEBVIEW_CONTROLS_CREATING.lock() { creating.remove(&label); }
@@ -1504,21 +1406,15 @@ pub async fn create_x11_webview_controls(
             log::error!("✗ X11 webview controls creation failed: {}", e);
             format!("X11 webview controls creation failed: {}", e)
         })?;
-    log::info!("✓ Received XID from GTK thread: 0x{:x}", window_xid);
 
     // Store the info (async lock)
-    log::info!("Storing controls info...");
     {
         let mut controls = X11_WEBVIEW_CONTROLS.lock().await;
         controls.insert(label.clone(), X11WebviewControlsInfo { gtk_window_xid: window_xid });
     }
-    log::info!("✓ Controls info stored for {}", label);
 
     // Reset creation flag (creation complete)
     if let Ok(mut creating) = X11_WEBVIEW_CONTROLS_CREATING.lock() { creating.remove(&label); }
-    log::info!("✓ CREATING flag cleared");
-
-    log::info!("=== ✓ X11 webview controls created successfully with XID: 0x{:x} ===", window_xid);
 
     Ok(window_xid)
 }
@@ -1671,7 +1567,6 @@ pub async fn show_x11_webview_controls(_window: tauri::Window) -> Result<(), Str
             // Use XFlush instead of XSync to avoid blocking
             xlib::XFlush(display);
             xlib::XCloseDisplay(display);
-            log::info!("Showed X11 webview controls (XID: 0x{:x})", xid);
         } else {
             log::error!("Failed to open X11 display in show");
         }
@@ -1743,7 +1638,6 @@ pub async fn hide_x11_webview_controls(_window: tauri::Window) -> Result<(), Str
             // Use XFlush instead of XSync to avoid blocking
             xlib::XFlush(display);
             xlib::XCloseDisplay(display);
-            log::info!("Hid X11 webview controls (XID: 0x{:x})", xid);
         } else {
             log::error!("Failed to open X11 display in hide");
         }
@@ -1782,7 +1676,6 @@ pub async fn destroy_x11_webview_controls(_window: tauri::Window) -> Result<(), 
                 xlib::XCloseDisplay(display);
             }
         }
-        log::info!("Destroyed X11 webview controls for {} (XID: 0x{:x})", label, xid);
 
         // Reset the creation flag so controls can be recreated
         if let Ok(mut creating) = X11_WEBVIEW_CONTROLS_CREATING.lock() { creating.remove(&label); }

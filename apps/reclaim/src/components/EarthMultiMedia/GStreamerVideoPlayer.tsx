@@ -177,7 +177,6 @@ export function GStreamerVideoPlayer({
       try {
         const videoArea = videoAreaRef.current;
         if (!videoArea) {
-          console.error('[GStreamer] Video area ref not available');
           setState(s => ({ ...s, embeddedError: 'Video area not available' }));
           return;
         }
@@ -187,7 +186,6 @@ export function GStreamerVideoPlayer({
 
         // Validate bounds - must have reasonable size
         if (rect.width < 10 || rect.height < 10) {
-          console.warn('[GStreamer] Video area too small, will retry...', rect);
           // Don't set error - retry will happen when component re-renders
           // But set a timeout to retry
           setTimeout(setupVideoSurface, 200);
@@ -267,10 +265,8 @@ export function GStreamerVideoPlayer({
           // out into its own window).
           if (surfaceRetryRef.current < 4) {
             surfaceRetryRef.current += 1;
-            console.warn(`[GStreamer] invalid XID, retry ${surfaceRetryRef.current} for`, playerId);
             setTimeout(setupVideoSurface, 200);
           } else {
-            console.error('[GStreamer] Invalid XID returned:', xid);
             setState(s => ({ ...s, embeddedError: 'Invalid XID returned from surface creation' }));
           }
         }
@@ -282,11 +278,9 @@ export function GStreamerVideoPlayer({
         const hardFail = errorMsg.includes('Wayland') || errorMsg.includes('X11');
         if (!hardFail && surfaceRetryRef.current < 4) {
           surfaceRetryRef.current += 1;
-          console.warn(`[GStreamer] surface setup failed, retry ${surfaceRetryRef.current} for ${playerId}:`, errorMsg);
           setTimeout(setupVideoSurface, 200);
           return;
         }
-        console.error('[GStreamer] Video surface creation failed:', errorMsg);
         setState(s => ({
           ...s,
           embeddedMode: false,
@@ -487,7 +481,6 @@ export function GStreamerVideoPlayer({
         setState(s => ({ ...s, isLoading: false }));
       } catch (err) {
         const errorMsg = `Failed to load media: ${err}`;
-        console.error('[GStreamer] Load error:', errorMsg);
         setState(s => ({ ...s, error: errorMsg, isLoading: false }));
         onError?.(errorMsg);
       }
@@ -591,8 +584,8 @@ export function GStreamerVideoPlayer({
         eosFiredRef.current = ended;
         lastPositionRef.current = currentTime;
 
-      } catch (err) {
-        console.warn('Failed to poll player status:', err);
+      } catch {
+        // Non-fatal: the UI keeps its current state.
       }
     };
 
@@ -646,8 +639,8 @@ export function GStreamerVideoPlayer({
 
     try {
       await invoke('player_seek', { playerId, positionMs: Math.floor(timeMs) });
-    } catch (err) {
-      console.error('Seek failed:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   }, [playerId, state.gstreamerAvailable]);
 
@@ -669,8 +662,8 @@ export function GStreamerVideoPlayer({
     try {
       await invoke('player_set_muted', { playerId, muted: !state.isMuted });
       setState(s => ({ ...s, isMuted: !s.isMuted }));
-    } catch (err) {
-      console.error('Mute toggle failed:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   }, [playerId, state.isMuted, state.gstreamerAvailable]);
 
@@ -682,8 +675,8 @@ export function GStreamerVideoPlayer({
     try {
       await invoke('player_set_volume', { playerId, volume: clampedVol });
       setState(s => ({ ...s, volume: clampedVol, isMuted: clampedVol === 0 }));
-    } catch (err) {
-      console.error('Volume set failed:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   }, [playerId, state.gstreamerAvailable]);
 
@@ -700,8 +693,8 @@ export function GStreamerVideoPlayer({
         await document.exitFullscreen();
         setState(s => ({ ...s, isFullscreen: false }));
       }
-    } catch (err) {
-      console.error('Fullscreen error:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   };
 
@@ -715,8 +708,8 @@ export function GStreamerVideoPlayer({
       } else {
         await invoke('player_skip_backward', { playerId, seconds: Math.abs(seconds) });
       }
-    } catch (err) {
-      console.error('Skip failed:', err);
+    } catch {
+      // Non-fatal: the UI keeps its current state.
     }
   }, [playerId, state.gstreamerAvailable]);
 

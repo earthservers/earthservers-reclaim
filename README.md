@@ -58,7 +58,7 @@ Everything below runs **on your machine**. The only outbound traffic is the page
 - **Image slideshow** — shuffle/stagger across panes, fitted on load.
 - **Password‑protected playlists** — playlists are encrypted; lock them behind a media password (+ optional OTP).
 - **Media downloader** — manually save images/gifs/videos with your own descriptions (for the AI), plus **yt‑dlp** for streaming sites like YouTube. You pick the save location.
-- **Enhance (super‑resolution)** — one toolbar button cycles **Off → FSR → AI** for videos *and* photos. FSR (AMD FidelityFX 1.0 as in‑pipeline GL shaders) sharpens on any GPU; **AI (Real‑ESRGAN, fp16 on CUDA)** adds learned detail to ≤720p sources in real time (optional install, see below). Switching is live — no playback restart — and everything runs on‑device.
+- **Enhance (super‑resolution)** — one toolbar button cycles **Off → FSR → AI** for videos *and* photos. FSR (AMD FidelityFX 1.0 as in‑pipeline GL shaders) sharpens on any GPU; **AI (2x‑HFA2kAVCCompact, fp16 TensorRT)** adds learned detail to ≤720p sources in real time, sized to what your GPU can sustain (optional install, see below). Switching is live — no playback restart — and everything runs on‑device.
 
 ### 🕸️ Web Scraper
 - **Crawl & index** — create a job (base URL, crawl depth, max pages, optional URL pattern + content selectors); it crawls, extracts readable text, and indexes pages for **local full‑text search**.
@@ -191,14 +191,14 @@ Then in Reclaim's assistant, open the search‑settings (⚙) and confirm the UR
 ### AI video upscaling (optional, NVIDIA)
 
 The Media player's **Enhance** button always offers **FSR** (works on any GPU,
-nothing to install). To unlock the **AI (Real‑ESRGAN)** mode — a neural network
+nothing to install). To unlock the **AI** mode — a neural network
 that reconstructs detail in ≤720p video and photos — install the local runtime:
 
 ```bash
 ./scripts/install-ai-upscaler.sh
 ```
 
-This puts the bundled Real‑ESRGAN model (BSD‑licensed, `resources/aisr/`) plus
+This puts the bundled 2x‑HFA2kAVCCompact model (CC BY 4.0, `resources/aisr/`) plus
 the official onnxruntime‑gpu, NVIDIA CUDA runtime and TensorRT libraries (the
 same freely‑redistributable PyPI packages PyTorch uses) into
 `~/.earthreclaim/aisr` (~4 GB download). Restart Reclaim and the Enhance
@@ -207,9 +207,14 @@ current driver. Everything runs locally — the model is inert weights, runtime
 telemetry is disabled, and no frame ever leaves your machine. Uninstall by
 deleting the directory.
 
-Notes: AI engages on ≤720p sources (where super‑resolution actually matters)
-and transparently falls back to FSR above that; if the GPU can't keep up on a
-given clip, frames drop smoothly rather than stalling playback. The model runs
+Notes: AI mode sizes itself to your GPU. At startup it times the model once,
+then for each video it picks the largest input that fits in about 75% of a
+frame interval at that video's frame rate. Sources that fit are upscaled at
+full size. Bigger or faster sources are shrunk first, then doubled (always
+at least 1.5x net), and anything that still won't fit uses FSR instead, so AI
+mode doesn't drop frames. On an RTX 4060 Ti, 360p at 60 fps and 480p at 30
+fps get the full 2x, 480p at 60 fps and 720p at 24–30 fps are shrunk first,
+and 720p at 60 fps (or anything above 720p) uses FSR. The model runs
 as an fp16 TensorRT engine — the **first** AI engage compiles it (one‑time,
 can take a few minutes; cached in `~/.earthreclaim/aisr/trt-cache`), and if
 TensorRT is missing it falls back to plain CUDA (`EARTH_AISR_TRT=off` forces
@@ -316,6 +321,19 @@ Reclaim checks GitHub Releases on launch and shows a banner if a newer version i
 
 Issues and PRs welcome. See `CLAUDE.md` for the developer guide, commit conventions, and project layout.
 
+## Credits
+
+- **AI upscaler model:** "2x-HFA2kAVCCompact" by Helaman (Phhofm), licensed
+  under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+  ([source](https://github.com/Phhofm/models/releases/tag/2xHFA2kAVCCompact)).
+  Reclaim ships it with an added 8-bit RGBA input/output wrapper; the weights
+  are unchanged. Details in [`resources/aisr/README.md`](resources/aisr/README.md).
+- **Model architecture:** SRVGGNetCompact from
+  [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang
+  (BSD 3-Clause).
+- **FSR:** AMD FidelityFX Super Resolution 1.0 (EASU + RCAS), MIT.
+
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Bundled third-party models keep their own
+licenses (see Credits).

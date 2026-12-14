@@ -84,8 +84,8 @@ export function GStreamerPlayer({ onClose, className = '' }: GStreamerPlayerProp
         // Check YouTube availability
         const available = await invoke<boolean>('check_youtube_available');
         setYoutubeAvailable(available);
-      } catch (err) {
-        console.error('Failed to check YouTube availability:', err);
+      } catch {
+        // Non-fatal: the UI keeps its current state.
       }
     };
 
@@ -101,8 +101,8 @@ export function GStreamerPlayer({ onClose, className = '' }: GStreamerPlayerProp
         if (typeof newStatus.state === 'object' && 'Error' in newStatus.state) {
           setError(newStatus.state.Error);
         }
-      } catch (err) {
-        // Don't spam errors during polling
+      } catch {
+        // Polling: a missed tick is retried on the next one.
       }
     }, 500);
 

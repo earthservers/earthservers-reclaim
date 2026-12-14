@@ -106,8 +106,7 @@ export function ImageViewer({
         } else {
           setImageSrc(objectUrl);
         }
-      } catch (err) {
-        console.warn('[ImageViewer] fs read failed, falling back to asset protocol:', err);
+      } catch {
         if (!cancelled) setImageSrc(convertFileSrc(filePath));
       }
     })();
