@@ -5,7 +5,7 @@ All notable changes to Earth Reclaim are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.2.8] - 2026-12-14
 
 ### Changed
 
@@ -31,6 +31,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upscaler no longer write file names, URLs, stream metadata or debug
   messages to the terminal or the browser console. Only warnings and errors
   remain, and warnings stay hidden unless `RUST_LOG` is set.
+
+### Security
+
+- **SQLite 3.54.1** (rusqlite 0.41): fixes CVE-2026-119375, where opening a
+  crafted database together with a crafted `-wal` file could return stale
+  process memory. Reclaim only opens its own database, so this needed local
+  write access to your profile, but the bundled SQLite is now patched.
+- **Dependency updates for RustSec advisories:** serde_json 1.0.157 and
+  url 2.5.9 (crafted JSON or nested `blob:` URLs could crash the app),
+  libz-sys 1.1.33 (heap overflow), cookie 0.18.4, quinn-udp 0.5.16, plus
+  event-listener, rustix and two yanked crates.
+- The remaining zip 4.x advisories come from the updater's Windows-only code,
+  which the Linux release doesn't compile; they're triaged in `deny.toml`
+  until the Tauri 2.12 upgrade.
 
 ## [1.2.7] - 2026-10-24
 
